@@ -1,0 +1,221 @@
+#+title: The Wire Protocol
+
+* Overview
+
+Kairos ships a TCP wire protocol in the =kairos/wire= package that lets multiple processes share a single Kairos database instance over the network. The protocol is binary-framed and supports concurrent reads with serialized writes through the server's transactor.
+
+The package exposes two special variables for default connection settings:
+
+| Variable        | Default value | Description                       |
+|-----------------+---------------+-----------------------------------|
+| =*default-host*= | ="127.0.0.1"= | Default host used by clients      |
+| =*default-port*= | =7878=        | Default TCP port for server/client |
+
+* Server API
+
+The server side of the wire protocol is built around the =wire-server= structure. A server owns a listening socket, an accept loop thread, and a reference to the database it serves.
+
+** Creating and Starting a Server
+
+#+begin_src lisp
+;; Create a wire server bound to a database
+(defvar *server*
+  (kairos/wire:make-wire-server :host "0.0.0.0" :port 7878))
+
+;; Start accepting connections
+(kairos/wire:start-server *server*)
+#+end_src
+
+=start-server= spawns a background thread that runs the accept loop. The server is then ready to handle incoming client connections.
+
+** Checking and Stopping
+
+#+begin_src lisp
+;; Is the server running?
+(kairos/wire:wire-server-running-p *server*)
+;; => T
+
+;; Stop the server and close the listening socket
+(kairos/wire:stop-server *server*)
+#+end_src
+
+After =stop-server= returns, =wire-server-running-p= will report =NIL= and no new connections will be accepted. Existing client connections are closed.
+
+** Accept and Handle
+
+The low-level entry point for the accept loop is =accept-and-handle=. This is normally called internally by =start-server=, but you can invoke it directly in your own thread if you need custom control over the accept loop:
+
+#+begin_src lisp
+(kairos/wire:accept-and-handle *server*)
+#+end_src
+
+It blocks waiting for a single client connection, handles it, and returns. Call it in a loop to replicate what =start-server= does automatically.
+
+* Client API
+
+The client side uses the =wire-client= structure. A client holds a TCP socket to the server and serializes requests over it.
+
+** Connecting and Disconnecting
+
+#+begin_src lisp
+;; Create a client and connect to a running server
+(defvar *client*
+  (kairos/wire:make-wire-client :host "127.0.0.1" :port 7878))
+
+(kairos/wire:client-connect *client*)
+
+;; Check connection state
+(kairos/wire:client-connected-p *client*)
+;; => T
+
+;; Disconnect when done
+(kairos/wire:client-disconnect *client*)
+#+end_src
+
+If you omit =:host= or =:port= when calling =make-wire-client=, the values of =*default-host*= and =*default-port*= are used.
+
+** Sending Raw Messages
+
+#+begin_src lisp
+;; Send an arbitrary message payload and read the response
+(kairos/wire:client-send *client* message)
+#+end_src
+
+=client-send= is the primitive used by the higher-level client operations below. Most application code will not call it directly.
+
+** Querying
+
+#+begin_src lisp
+;; Run a Datalog query on the remote server
+(kairos/wire:client-query *client*
+                          :select ?u
+                          :where ((?u :user/name ?name)))
+#+end_src
+
+The query arguments mirror the local =kairos:q= macro. The client serializes the query, sends it, and returns the decoded result set.
+
+** Transacting
+
+#+begin_src lisp
+;; Send a batch of datoms to the server as a transaction
+(kairos/wire:client-transact *client*
+                             (list (kairos:make-datom 100 :user/name "Alice")))
+#+end_src
+
+The server applies the datoms through its transactor and returns the new basis.
+
+** Entity Lookup
+
+#+begin_src lisp
+;; Fetch an entity by ID from the remote server
+(kairos/wire:client-entity *client* 100)
+#+end_src
+
+Returns a plist of attribute-value pairs for the requested entity ID.
+
+** Time Travel
+
+#+begin_src lisp
+;; Snapshot of the database as of a transaction
+(kairos/wire:client-db-as-of *client* tx-id)
+
+;; Changes since a transaction
+(kairos/wire:client-db-since *client* tx-id)
+#+end_src
+
+These mirror the local =db-as-of= and =db-since= operations but execute on the server and return a serialized snapshot.
+
+** Synchronization and Health
+
+#+begin_src lisp
+;; Sync a local peer with the remote server
+(kairos/wire:client-sync *client*)
+
+;; Ping the server (round-trip health check)
+(kairos/wire:client-ping *client*)
+;; => T
+#+end_src
+
+=client-sync= pulls any missing data blocks from the server so the local peer reaches the same basis. =client-ping= sends a minimal round-trip message and returns true if the server responded.
+
+* Protocol Messages
+
+The wire protocol frames each message with a length prefix and an operation tag. The supported operations are:
+
+| Operation    | Client function         | Description                                  |
+|--------------+-------------------------+----------------------------------------------|
+| transact     | =client-transact=       | Send a batch of datoms to the server         |
+| query        | =client-query=          | Send a Datalog query and get results         |
+| entity       | =client-entity=         | Look up an entity by ID                      |
+| db-as-of     | =client-db-as-of=       | Get a historical snapshot as of a tx ID      |
+| db-since     | =client-db-since=       | Get changes since a tx ID                    |
+| sync         | =client-sync=           | Synchronize local peer with the server       |
+| ping         | =client-ping=           | Health check round-trip                      |
+
+* A Complete Example
+
+#+begin_src lisp
+;; Server side
+(defvar *server* (kairos/wire:make-wire-server :port 7878))
+(kairos/wire:start-server *server*)
+
+;; Client side
+(defvar *client* (kairos/wire:make-wire-client :port 7878))
+(kairos/wire:client-connect *client*)
+
+;; Verify connectivity
+(kairos/wire:client-ping *client*)
+;; => T
+
+;; Transact remotely
+(kairos/wire:client-transact *client*
+                             (list (kairos:make-datom 1 :user/name "Bob")))
+
+;; Query remotely
+(kairos/wire:client-query *client*
+                          :select ?name
+                          :where ((?e :user/name ?name)))
+;; => (("Bob"))
+
+;; Fetch an entity
+(kairos/wire:client-entity *client* 1)
+;; => (:USER/NAME "Bob")
+
+;; Shut down
+(kairos/wire:client-disconnect *client*)
+(kairos/wire:stop-server *server*)
+#+end_src
+
+* Performance Considerations
+
+- The wire protocol uses binary serialization for compact messages.
+- Reads are concurrent and do not block on the server's transactor lock.
+- Writes are serialized through the transactor so transactions are applied in arrival order.
+- =client-sync= transfers only the blocks the local peer is missing, so repeated syncs are cheap when the database has not changed.
+- For long-running clients, call =client-ping= periodically to detect dropped connections early.
+
+* API Summary
+
+| Symbol                       | Signature                                          | Description                          |
+|------------------------------+----------------------------------------------------+--------------------------------------|
+| =*default-host*=             | string                                             | Default client host                  |
+| =*default-port*=             | integer                                            | Default server/client port           |
+| =wire-server=                | structure                                          | Server handle                        |
+| =make-wire-server=           | (&key host port) -> wire-server                    | Create a server                      |
+| =start-server=               | (server) -> t                                      | Start the accept loop                |
+| =stop-server=                | (server) -> t                                      | Stop the server                      |
+| =wire-server-running-p=      | (server) -> boolean                                | Check if running                     |
+| =accept-and-handle=          | (server) -> t                                      | Handle one connection                |
+| =wire-client=                | structure                                          | Client handle                        |
+| =make-wire-client=           | (&key host port) -> wire-client                    | Create a client                      |
+| =client-connect=             | (client) -> t                                      | Open the connection                  |
+| =client-disconnect=          | (client) -> t                                      | Close the connection                 |
+| =client-connected-p=         | (client) -> boolean                                | Check if connected                   |
+| =client-send=                | (client message) -> response                       | Send a raw message                   |
+| =client-query=               | (client &rest query-args) -> results               | Run a remote query                   |
+| =client-transact=            | (client datoms) -> basis                           | Apply a remote transaction           |
+| =client-entity=              | (client eid) -> plist                              | Fetch an entity                      |
+| =client-db-as-of=            | (client tx-id) -> snapshot                         | Historical snapshot                  |
+| =client-db-since=            | (client tx-id) -> changes                          | Changes since a tx                   |
+| =client-sync=                | (client) -> basis                                  | Sync local peer with server          |
+| =client-ping=                | (client) -> boolean                                | Health check                         |

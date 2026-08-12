@@ -1,0 +1,329 @@
+#+title: The Kairos Data Model
+
+* Datoms: The Atomic Unit
+
+All data in Kairos is stored as datoms. A datom is an immutable 5-tuple consisting of:
+
+| Slot     | Accessor       | Type                  | Description                                              |
+|----------+----------------+-----------------------+----------------------------------------------------------|
+| E        | =datom-e=      | (unsigned-byte 64)    | Entity ID identifying the entity                         |
+| A        | =datom-a=      | symbol                | Attribute name (keyword, e.g. =:person/name=)            |
+| V        | =datom-v=      | (type-dependent)      | Value (string, integer, ref, boolean, etc.)              |
+| TX       | =datom-tx=     | (unsigned-byte 64)    | Transaction ID in which the datom was asserted/retracted |
+| ADDED-P  | =datom-added-p= | boolean              | =t= for an assertion, =nil= for a retraction             |
+
+Datoms are implemented as a Common Lisp struct (via =defstruct=) in the =kairos/datom= package. They are immutable: once created, their slots do not change (except for =tx=, which the transactor overwrites with the real transaction ID during =transact=).
+
+** make-datom
+
+The =make-datom= constructor creates a new datom. It is exported from both the =kairos= and =kairos/datom= packages.
+
+Signature:
+
+#+begin_src lisp
+(kairos:make-datom e a v &optional (tx 0) (added-p t))
+#+end_src
+
+The =tx= and =added-p= arguments are optional. By default, =tx= is 0 (the transactor assigns the real value during commit) and =added-p= is =t= (assertion). Pass =nil= for =added-p= to create a retraction.
+
+#+begin_src lisp
+;; Assertion: Alice has name "Alice"
+(kairos:make-datom 1 :person/name "Alice")
+;; => #S(DATOM :E 1 :A :PERSON/NAME :V "Alice" :TX 0 :ADDED-P T)
+
+;; Retraction: Alice no longer has age 30
+(kairos:make-datom 1 :person/age 30 0 nil)
+;; => #S(DATOM :E 1 :A :PERSON/AGE :V 30 :TX 0 :ADDED-P NIL)
+#+end_src
+
+Note that =tx= and =added-p= are positional =&optional= arguments, not keyword arguments. To create a retraction, you must provide =tx= first (typically 0):
+
+#+begin_src lisp
+;; Correct: positional arguments
+(kairos:make-datom 1 :person/age 30 0 nil)
+
+;; Incorrect: this would set tx to :added-p and added-p to nil
+;; (kairos:make-datom 1 :person/age 30 :added-p nil)
+#+end_src
+
+** Datom Accessors
+
+The following accessor functions are exported from the =kairos= package:
+
+| Accessor        | Description                                              |
+|-----------------+----------------------------------------------------------|
+| =datom-e=       | Returns the entity ID (unsigned 64-bit integer)          |
+| =datom-a=       | Returns the attribute name (keyword symbol)              |
+| =datom-v=       | Returns the value (type depends on attribute declaration)|
+| =datom-tx=      | Returns the transaction ID (unsigned 64-bit integer)     |
+
+The =datom-added-p= accessor is exported from the =kairos/datom= package but not from the =kairos= package:
+
+#+begin_src lisp
+(let ((d (kairos:make-datom 1 :person/name "Alice")))
+  (kairos:datom-e d)   ;; => 1
+  (kairos:datom-a d)   ;; => :PERSON/NAME
+  (kairos:datom-v d)   ;; => "Alice"
+  (kairos:datom-tx d)  ;; => 0
+  (kairos/datom:datom-added-p d)) ;; => T
+#+end_src
+
+** Datom Equality
+
+The =datom== function (exported from =kairos/datom=) returns =t= if two datoms are equal across all five slots:
+
+#+begin_src lisp
+(kairos/datom:datom=
+ (kairos:make-datom 1 :person/name "Alice" 1 t)
+ (kairos:make-datom 1 :person/name "Alice" 1 t))
+;; => T
+
+(kairos/datom:datom=
+ (kairos:make-datom 1 :person/name "Alice" 1 t)
+ (kairos:make-datom 1 :person/name "Alice" 2 t))
+;; => NIL (different tx)
+#+end_src
+
+* Entities
+
+An entity is not a separate object; it is the collection of all datoms sharing the same entity ID. Entity IDs are unsigned 64-bit integers. You assign them manually when creating datoms.
+
+** entity
+
+The =entity= function (from the =kairos= package) returns an entity as a property list (plist). Each attribute-value pair from the active datoms for that entity ID is included:
+
+#+begin_src lisp
+(kairos:entity 1)
+;; => (:person/name "Alice" :person/email "alice@example.com" :person/age 30)
+#+end_src
+
+You can access individual attributes using =getf=:
+
+#+begin_src lisp
+(getf (kairos:entity 1) :person/name)
+;; => "Alice"
+
+(getf (kairos:entity 1) :person/age)
+;; => 30
+#+end_src
+
+Only active (non-retracted) datoms are included in the plist. Retracted values are not visible through =entity=.
+
+** touch
+
+The =touch= function is a no-op in the current implementation. Since =entity= already loads all attributes eagerly, =touch= simply returns its argument unchanged:
+
+#+begin_src lisp
+(kairos:touch (kairos:entity 1))
+;; => (:person/name "Alice" :person/email "alice@example.com" :person/age 30)
+#+end_src
+
+* Value Types
+
+Kairos supports eight value types, each identified by a keyword constant. The =kairos/schema= package exports constant variables for each type:
+
+| Keyword             | Constant              | Lisp Type                       | Description                          |
+|---------------------+-----------------------+---------------------------------+--------------------------------------|
+| =:db.type/string=   | =+type-string+=       | string                          | UTF-8 text                           |
+| =:db.type/integer=  | =+type-integer+=      | integer                         | Signed 64-bit integer                |
+| =:db.type/float=    | =+type-float+=        | double-float                    | IEEE 754 double-precision float      |
+| =:db.type/instant=  | =+type-instant+=      | integer                         | Milliseconds since Unix epoch        |
+| =:db.type/uuid=     | =+type-uuid+=         | string                          | UUID stored as string                |
+| =:db.type/ref=      | =+type-ref+=          | (unsigned-byte 64)              | Reference to another entity ID       |
+| =:db.type/boolean=  | =+type-boolean+=      | boolean                         | True or false                        |
+| =:db.type/bytes=    | =+type-bytes+=        | (vector (unsigned-byte 8))      | Binary octet vector                  |
+
+** Type Validation
+
+The =value-conforms-p= function (from =kairos/schema=) checks whether a Lisp value conforms to an attribute's declared type and cardinality:
+
+#+begin_src lisp
+(let ((attr (kairos/schema:schema-attribute *schema* :person/age)))
+  (kairos/schema:value-conforms-p attr 30))   ;; => T (integer matches :db.type/integer)
+  (kairos/schema:value-conforms-p attr "30")) ;; => NIL (string does not match)
+#+end_src
+
+For =:db.card/many= attributes, =value-conforms-p= accepts either a scalar (single value) or a sequence (multiple values). Each element must conform to the attribute's value type.
+
+** Type Coercion
+
+The =coerce-value= function (from =kairos/schema=) attempts lossless conversion of a value to an attribute's declared type. If conversion is not possible, it signals a =type-mismatch= condition with a =coerce-value= restart.
+
+Supported coercions:
+
+| Target Type      | Accepted Source Types              |
+|------------------+------------------------------------|
+| =:db.type/string=  | integer, float, symbol, boolean  |
+| =:db.type/integer= | string (if parseable), float (if integral) |
+| =:db.type/float=   | integer, string (if parseable)   |
+| =:db.type/boolean= | string ("true"/"false"), integer (0/1) |
+| =:db.type/ref=     | integer (if unsigned 64-bit)     |
+
+#+begin_src lisp
+(let ((attr (kairos/schema:schema-attribute *schema* :person/age)))
+  (kairos/schema:coerce-value attr "30"))
+;; => 30, T  (coerced string to integer)
+#+end_src
+
+* References and Joins
+
+When an attribute has type =:db.type/ref=, its value is the entity ID of another entity. This is how relationships work in Kairos. The VAET index provides efficient reverse lookups for reference attributes.
+
+#+begin_src lisp
+;; Alice (entity 1) works at Acme Corp (entity 2)
+(kairos:transact
+ (list (kairos:make-datom 1 :person/employer 2)
+       (kairos:make-datom 2 :company/name "Acme Corp")))
+
+;; Forward query: find Alice's employer's name
+(kairos:q :select (?company-name)
+          :where ((?p :person/name "Alice")
+                  (?p :person/employer ?c)
+                  (?c :company/name ?company-name)))
+;; => (("Acme Corp"))
+
+;; Reverse query: find everyone who works at Acme Corp
+(kairos:q :select (?person-name)
+          :where ((?p :person/employer ?c)
+                  (?c :company/name "Acme Corp")
+                  (?p :person/name ?person-name)))
+;; => (("Alice"))
+#+end_src
+
+* The Four Indexes
+
+Kairos maintains four covering indexes, each sorted by a different key ordering. All four contain the same datoms but in different sort orders, enabling efficient access for different query patterns.
+
+| Index | Key Order  | Sort Key Function | Primary Use Case                                |
+|-------+------------+-------------------+-------------------------------------------------|
+| EAVT  | E, A, V, TX | =eavt-key=       | "Give me everything about this entity"          |
+| AEVT  | A, E, V, TX | =aevt-key=       | "For this attribute, which entities have values"|
+| AVET  | A, V, E, TX | =avet-key=       | "Which entities have this value for this attr"  |
+| VAET  | V, A, E, TX | =vaet-key=       | "Who references this entity" (reverse refs)     |
+
+The key functions are exported from the =kairos/datom= package:
+
+#+begin_src lisp
+(let ((d (kairos:make-datom 1 :person/name "Alice" 5 t)))
+  (kairos/datom:eavt-key d) ;; => (1 :PERSON/NAME "Alice" 5)
+  (kairos/datom:aevt-key d) ;; => (:PERSON/NAME 1 "Alice" 5)
+  (kairos/datom:avet-key d) ;; => (:PERSON/NAME "Alice" 1 5)
+  (kairos/datom:vaet-key d) ;; => ("Alice" :PERSON/NAME 1 5)
+#+end_src
+
+The VAET index is only meaningful for =:db.type/ref= attributes, where the value is an entity ID. For non-ref attributes, the VAET index is maintained but rarely useful.
+
+* Immutability
+
+Datoms are never modified in place. When you assert a new value for a =:db.card/one= attribute, the transactor:
+
+1. Inserts the new assertion datom (with =added-p = t=).
+2. Inserts an implicit retraction datom for the old value (with =added-p = nil=).
+
+Both datoms remain in the database with their respective transaction IDs. This enables time-travel queries via =db-as-of=, =db-since=, and =db-history=.
+
+#+begin_src lisp
+;; Transaction 1: assert Alice's age is 30
+(kairos:transact (list (kairos:make-datom 1 :person/age 30)))
+
+;; Transaction 2: assert Alice's age is 31 (auto-retracts 30)
+(kairos:transact (list (kairos:make-datom 1 :person/age 31)))
+
+;; Current view: only 31 is visible
+(getf (kairos:entity 1) :person/age) ;; => 31
+
+;; Historical view: both 30 and 31 are visible
+;; (along with the retraction of 30)
+(kairos:db-history)
+#+end_src
+
+* Cardinality
+
+Cardinality controls how many values an entity can have for a given attribute. The =kairos/schema= package exports two constants:
+
+| Constant       | Keyword         | Description                                          |
+|----------------+-----------------+------------------------------------------------------|
+| =+card-one+=   | =:db.card/one=  | At most one value per entity                         |
+| =+card-many+=  | =:db.card/many= | Multiple values per entity (set semantics)           |
+
+** :db.card/one
+
+An entity can have at most one active value for a =:db.card/one= attribute. Asserting a new value automatically generates an implicit retraction for the previous value. You do not need to manually retract the old value.
+
+#+begin_src lisp
+;; Assert age 30
+(kairos:transact (list (kairos:make-datom 1 :person/age 30)))
+(getf (kairos:entity 1) :person/age) ;; => 30
+
+;; Assert age 31 - old value (30) is automatically retracted
+(kairos:transact (list (kairos:make-datom 1 :person/age 31)))
+(getf (kairos:entity 1) :person/age) ;; => 31
+#+end_src
+
+** :db.card/many
+
+An entity can have multiple active values for a =:db.card/many= attribute. Each assertion adds a new value without retracting existing ones. To remove a specific value, you must explicitly retract it.
+
+#+begin_src lisp
+;; Add friend 2
+(kairos:transact (list (kairos:make-datom 1 :person/friends 2)))
+
+;; Add friend 3
+(kairos:transact (list (kairos:make-datom 1 :person/friends 3)))
+
+;; Both friends are present
+(getf (kairos:entity 1) :person/friends) ;; => (2 3)
+
+;; Remove friend 2 (explicit retraction)
+(kairos:transact (list (kairos:make-datom 1 :person/friends 2 0 nil)))
+
+;; Only friend 3 remains
+(getf (kairos:entity 1) :person/friends) ;; => (3)
+#+end_src
+
+* Datom Encoding
+
+Datoms can be serialized to and from compact octet vectors for storage and transmission. These functions are exported from the =kairos/datom= package.
+
+** encode-datom
+
+The =encode-datom= function converts a datom to an octet vector. The encoding is:
+
+- 8 bytes: entity ID (uint64, big-endian)
+- 4 bytes: attribute name length (uint32)
+- N bytes: attribute name (UTF-8)
+- 1 byte: value type tag
+- Variable: value data (type-dependent encoding)
+- 8 bytes: transaction ID (uint64, big-endian)
+- 1 byte: added-p flag (0 or 1)
+
+#+begin_src lisp
+(let ((d (kairos:make-datom 1 :person/name "Alice" 5 t)))
+  (kairos/datom:encode-datom d))
+;; => #<VECTOR (UNSIGNED-BYTE 8) length 28>
+#+end_src
+
+** decode-datom
+
+The =decode-datom= function converts an octet vector back into a datom. It returns two values: the datom and the new offset.
+
+#+begin_src lisp
+(let* ((d (kairos:make-datom 1 :person/name "Alice" 5 t))
+       (octets (kairos/datom:encode-datom d)))
+  (kairos/datom:decode-datom octets))
+;; => #S(DATOM :E 1 :A :PERSON/NAME :V "Alice" :TX 5 :ADDED-P T), 28
+#+end_src
+
+The value type tags used in encoding:
+
+| Tag | Constant         | Type            |
+|-----+------------------+-----------------|
+| 0   | =+tag-nil+=      | nil             |
+| 1   | =+tag-string+=   | string          |
+| 2   | =+tag-integer+=  | integer         |
+| 3   | =+tag-float+=    | double-float    |
+| 4   | =+tag-boolean+=  | boolean         |
+| 5   | =+tag-ref+=      | entity ref      |
+| 6   | =+tag-bytes+=    | octet vector    |
+| 7   | =+tag-uuid+=     | UUID (string)   |
+| 8   | =+tag-instant+=  | instant (int64) |

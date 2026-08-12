@@ -1,0 +1,595 @@
+#+title: Transactions
+
+All data changes in Kairos happen through transactions. A transaction is a batch of datoms that either all succeed or all fail. The transactor serializes transactions, validates them against the schema, appends them to the write-ahead log (WAL) for durability, applies them to the four indexes, and publishes a new database basis.
+
+The transaction layer lives in the =kairos/transactor= package. The =kairos= public package re-exports =transact= and =with-transaction= for convenience. The full set of transactor operations (basis access, view construction, lease management, WAL replay) is available from =kairos/transactor= directly.
+
+* The transact Function
+
+The =transact= function is the primary entry point for writing data. It is exported from both the =kairos= and =kairos/transactor= packages, with slightly different signatures.
+
+** Public API (kairos package)
+
+#+begin_src lisp
+(kairos:transact datoms)
+#+end_src
+
+Applies =datoms= (a list of =datom= objects) as a single atomic transaction using the current =*transactor*= (bound by =connect= or =with-db=). Returns the new database basis (a =basis-view=).
+
+If no transactor is connected, an error is signaled. After the transaction commits, the peer cache is synced so that subsequent reads see the new data.
+
+** Internal API (kairos/transactor package)
+
+#+begin_src lisp
+(kairos/transactor:transact transactor datoms)
+#+end_src
+
+Takes an explicit =transactor= instance and a sequence of datoms. This is the lower-level function that the public =kairos:transact= delegates to.
+
+** Transaction lifecycle
+
+When =transact= is called, the following steps occur in order:
+
+1. *Validate*: Each datom is validated against the schema. The attribute must be registered (=unknown-attribute= condition if not), and the value must conform to the attribute's type and cardinality (=type-mismatch= condition if not).
+2. *Append to WAL*: The datoms are appended to the write-ahead log and fsync'd for durability. If no WAL is configured (in-memory mode), a monotonically increasing transaction ID is generated instead.
+3. *Apply to indexes*: Each datom is stamped with the transaction ID and inserted into all four indexes (EAVT, AEVT, AVET, VAET). Both assertions and retractions are inserted; retractions are recorded with =added-p = nil= so that time-travel views can reconstruct past states.
+4. *Publish*: The new full basis is stored internally, and a current =basis-view= (showing only active datoms) is published as the database state.
+
+The entire operation is serialized by a mutex lock on the transactor, ensuring single-writer semantics.
+
+#+begin_src lisp
+;; Assert three facts about entity 1 in a single transaction
+(kairos:transact
+ (list (kairos:make-datom 1 :person/name "Alice")
+       (kairos:make-datom 1 :person/email "alice@example.com")
+       (kairos:make-datom 1 :person/age 30)))
+;; => #<BASIS-VIEW tx-id=1>
+#+end_src
+
+The returned =basis-view= is the new current database state. You can pass it to query functions or use it for time-travel views.
+
+* Datoms: Assertions and Retractions
+
+A datom with =added-p = t= (the default) is an assertion. A datom with =added-p = nil= is a retraction. The =make-datom= constructor controls this via its optional arguments.
+
+** make-datom
+
+#+begin_src lisp
+(kairos:make-datom e a v &optional (tx 0) (added-p t))
+#+end_src
+
+The =tx= and =added-p= arguments are positional = &optional=, not keyword arguments. By default, =tx= is 0 (the transactor overwrites it with the real transaction ID during commit) and =added-p= is =t= (assertion). Pass =nil= for =added-p= to create a retraction.
+
+#+begin_src lisp
+;; Assertion: Alice has name "Alice"
+(kairos:make-datom 1 :person/name "Alice")
+;; => #S(DATOM :E 1 :A :PERSON/NAME :V "Alice" :TX 0 :ADDED-P T)
+
+;; Retraction: Alice no longer has age 30
+;; Note: tx must be provided (typically 0) before added-p
+(kairos:make-datom 1 :person/age 30 0 nil)
+;; => #S(DATOM :E 1 :A :PERSON/AGE :V 30 :TX 0 :ADDED-P NIL)
+#+end_src
+
+** Assertions
+
+An assertion adds a fact to the database. The datom's =added-p= slot is =t=:
+
+#+begin_src lisp
+;; Assert that Alice is 30
+(kairos:transact
+ (list (kairos:make-datom 1 :person/age 30)))
+#+end_src
+
+** Retractions
+
+A retraction removes a fact from the database. The datom's =added-p= slot is =nil=. You must provide the same (entity, attribute, value) triple as the original assertion:
+
+#+begin_src lisp
+;; Later, retract that fact
+(kairos:transact
+ (list (kairos:make-datom 1 :person/age 30 0 nil)))
+#+end_src
+
+Retractions do not delete datoms from the indexes. Instead, a retraction datom (with =added-p = nil=) is inserted alongside the original assertion. The current database view filters out retracted datoms; the historical view (via =db-history=) shows both.
+
+* Cardinality and Automatic Retractions
+
+The behavior of assertions depends on the attribute's cardinality.
+
+** :db.card/one attributes
+
+For =:db.card/one= attributes, asserting a new value on an entity that already has a value automatically generates an implicit retraction for the old value. You do not need to manually retract.
+
+The transactor's =apply-transaction= function handles this: for each assertion on a =:card-one= attribute, it searches the EAVT index for existing active assertions with the same (entity, attribute) pair. If it finds one with a different value, it creates a retraction datom for the old value and inserts it into all four indexes.
+
+#+begin_src lisp
+;; Transaction 1: assert Alice's age is 30
+(kairos:transact
+ (list (kairos:make-datom 1 :person/age 30)))
+(getf (kairos:entity 1) :person/age) ;; => 30
+
+;; Transaction 2: assert Alice's age is 31
+;; The old value (30) is automatically retracted
+(kairos:transact
+ (list (kairos:make-datom 1 :person/age 31)))
+(getf (kairos:entity 1) :person/age) ;; => 31
+#+end_src
+
+If the new value is the same as the existing value, no implicit retraction is generated. The assertion is still inserted (with the new transaction ID), which updates the "last modified" timestamp for that fact.
+
+** :db.card/many attributes
+
+For =:db.card/many= attributes, each assertion adds a new value without retracting existing ones. The attribute behaves as a set. To remove a specific value, you must explicitly retract it:
+
+#+begin_src lisp
+;; Add friend 2
+(kairos:transact
+ (list (kairos:make-datom 1 :person/friends 2)))
+
+;; Add friend 3
+(kairos:transact
+ (list (kairos:make-datom 1 :person/friends 3)))
+
+;; Both friends are present
+(getf (kairos:entity 1) :person/friends) ;; => (2 3)
+
+;; Remove friend 2 (explicit retraction required)
+(kairos:transact
+ (list (kairos:make-datom 1 :person/friends 2 0 nil)))
+
+;; Only friend 3 remains
+(getf (kairos:entity 1) :person/friends) ;; => (3)
+#+end_src
+
+* The with-transaction Macro
+
+For read-modify-write patterns, use =with-transaction= to execute a body of code within an atomic transaction. Datoms asserted or retracted within the body are collected and committed atomically when the body returns normally.
+
+** Public API (kairos package)
+
+#+begin_src lisp
+(kairos:with-transaction &body body)
+#+end_src
+
+Executes =body= within a transaction using the current =*transactor=. Datoms are accumulated via =tx-assert= and =tx-retract= (see below) and committed atomically when =body= returns. If =body= signals a condition, the transaction is aborted and no datoms are applied.
+
+** Internal API (kairos/transactor package)
+
+#+begin_src lisp
+(kairos/transactor:with-transaction (&optional (tx *transactor*)) &body body)
+#+end_src
+
+Takes an optional transactor argument (defaulting to =*transactor*=). Implements a retry loop: on =transaction-conflict=, the =retry-transaction= restart re-executes =body= from a fresh basis.
+
+** tx-assert and tx-retract
+
+Within a =with-transaction= body, use =tx-assert= and =tx-retract= to accumulate datoms. These are exported from =kairos/transactor=.
+
+#+begin_src lisp
+(kairos/transactor:tx-assert e a v)
+(kairos/transactor:tx-retract e a v)
+#+end_src
+
+=tx-assert= creates an assertion datom = (make-datom e a v 0 t)= and pushes it onto =*transaction-datoms*=. =tx-retract= creates a retraction datom = (make-datom e a v 0 nil)= and pushes it onto =*transaction-datoms*=.
+
+The =*transaction-datoms*= special variable (exported from =kairos/transactor=) is bound to an empty list at the start of each =with-transaction= body. When the body returns normally, the accumulated datoms are reversed and passed to =transact=. If the body signals a condition, the accumulated datoms are discarded.
+
+#+begin_src lisp
+;; Transfer 100 from account 1 to account 2
+(kairos:with-transaction ()
+  (let* ((db (kairos:db))
+         (balance-1 (kairos/datom:datom-v
+                     (first (kairos/transactor:view-lookup-entity db 1))))
+         (balance-2 (kairos/datom:datom-v
+                     (first (kairos/transactor:view-lookup-entity db 2)))))
+    (kairos/transactor:tx-retract 1 :account/balance balance-1)
+    (kairos/transactor:tx-assert 1 :account/balance (- balance-1 100))
+    (kairos/transactor:tx-retract 2 :account/balance balance-2)
+    (kairos/transactor:tx-assert 2 :account/balance (+ balance-2 100))))
+#+end_src
+
+If no datoms are accumulated (the body does not call =tx-assert= or =tx-retract=), no transaction is committed and no transaction ID is consumed.
+
+** Mixing with direct transact calls
+
+You can also call =kairos:transact= directly inside a =with-transaction= body, but this commits a separate transaction immediately rather than accumulating datoms. The two patterns should not be mixed: use either =tx-assert= / =tx-retract= within =with-transaction=, or =transact= outside of it.
+
+* Transaction IDs
+
+Every transaction receives a unique, monotonically increasing transaction ID. This ID is:
+
+- Assigned by the WAL (=tx-record-id=) when a WAL is configured, or generated as = (1+ (basis-tx-id full-basis))= in in-memory mode.
+- Stamped onto every datom in the transaction (overwriting the =tx= slot, which defaults to 0).
+- Stored in the basis as the =basis-tx-id= of the new database state.
+- The basis for time-travel queries (=db-as-of=, =db-since=).
+
+Transaction ID 0 is reserved for the initial schema and empty database state. The first real transaction receives ID 1 (or the next ID from the WAL if recovering from an existing log).
+
+You can retrieve the current transaction ID via =db-basis=:
+
+#+begin_src lisp
+(kairos:db-basis) ;; => 5 (the tx-id of the latest committed transaction)
+#+end_src
+
+Or from a specific basis or view:
+
+#+begin_src lisp
+(kairos/transactor:basis-tx-id (kairos:db))     ;; => 5
+(kairos/transactor:db-latest-tx (kairos:db))   ;; => 5
+#+end_src
+
+* Entity ID Allocation
+
+Entity IDs are unsigned 64-bit integers. Kairos does not provide a built-in ID allocation service; you manage entity IDs yourself. Common patterns include:
+
+** Manual counter
+
+#+begin_src lisp
+(defvar *next-id* 1000)
+
+(defun next-entity-id ()
+  (incf *next-id*))
+
+(kairos:transact
+ (list (kairos:make-datom (next-entity-id) :person/name "Bob")))
+#+end_src
+
+** UUID-based allocation
+
+Since =:db.type/uuid= attributes can serve as identity keys, you can use UUIDs as logical identifiers and map them to integer entity IDs at the application layer:
+
+#+begin_src lisp
+(defun uuid-to-id (uuid-string)
+  ;; Application-specific mapping from UUID to uint64
+  ...)
+#+end_src
+
+** Upsert with :identity uniqueness
+
+For attributes declared with =:unique :identity=, asserting a datom with a value that already exists merges into the existing entity. This eliminates the need for explicit ID allocation when you have a natural key:
+
+#+begin_src lisp
+;; If alice@example.com already exists, this updates that entity.
+;; If not, a new entity is created with the given ID.
+(kairos:transact
+ (list (kairos:make-datom 42 :person/email "alice@example.com")))
+#+end_src
+
+* Validation and Error Handling
+
+The transactor validates each datom before applying it. Validation happens in the =validate-datoms= function, which checks each datom against the schema.
+
+** Validation checks
+
+| Check              | Condition           | Description                                                        |
+|--------------------+---------------------+--------------------------------------------------------------------|
+| Attribute exists   | =unknown-attribute= | The attribute name must be registered in the schema                |
+| Type conformance   | =type-mismatch=     | The value must conform to the attribute's declared type            |
+
+If any datom fails validation, the entire transaction is aborted. No datoms are applied, no WAL entry is written, and no transaction ID is consumed.
+
+** Condition hierarchy
+
+All Kairos errors are subtypes of =kairos-error= (exported from =kairos=). The transaction-related conditions form this hierarchy:
+
+#+begin_src lisp
+kairos-error
+  kairos-transaction-error
+    transaction-conflict
+    transaction-aborted
+  kairos-schema-error
+    unknown-attribute
+    type-mismatch
+#+end_src
+
+The =kairos-transaction-error= conditions carry a =tx-id= slot (the transaction that failed, or =nil= if the error occurred before ID assignment). The =transaction-conflict= condition additionally carries a =conflicting-tx= slot identifying the transaction that committed first.
+
+** Restarts
+
+Several conditions expose restarts for programmatic or interactive recovery:
+
+| Condition              | Restart              | Description                                              |
+|------------------------+----------------------+----------------------------------------------------------|
+| =transaction-conflict= | =retry-transaction=  | Re-executes the transaction body from a fresh basis      |
+| =unknown-attribute=    | =register-attribute= | Registers the attribute on the fly (requires a thunk)    |
+| =type-mismatch=        | =coerce-value=       | Attempts lossless value coercion (requires a thunk)      |
+
+#+begin_src lisp
+;; Retry on transaction conflict
+(handler-bind
+    ((kairos:transaction-conflict
+      (lambda (c)
+        (invoke-restart 'retry-transaction))))
+  (kairos:with-transaction ()
+    (kairos/transactor:tx-assert 1 :account/balance new-balance)))
+#+end_src
+
+The =with-transaction= macro (from =kairos/transactor=) already establishes a =retry-transaction= restart that re-executes the body, so explicit handler binding is only needed when you want to limit retries or add logging.
+
+* The Basis and Basis Views
+
+The transactor maintains two representations of the database:
+
+** basis
+
+A =basis= is an immutable snapshot of the database at a specific transaction. It contains:
+
+| Slot     | Accessor          | Description                                                    |
+|----------+-------------------+----------------------------------------------------------------|
+| tx-id    | =basis-tx-id=     | Transaction ID of the last committed transaction               |
+| indexes  | =basis-indexes=   | Alist of index keywords to index objects (EAVT, AEVT, AVET, VAET) |
+| schema   | =basis-schema=    | Schema at this basis point                                     |
+
+The =make-basis= function creates a new basis:
+
+#+begin_src lisp
+(kairos/transactor:make-basis &key tx-id indexes schema)
+#+end_src
+
+The =basis-empty-p= predicate returns =t= if a basis has no datoms in any index.
+
+The =basis-index= function retrieves a specific index by keyword:
+
+#+begin_src lisp
+(kairos/transactor:basis-index basis :eavt) ;; => #<EAVT-INDEX ...>
+#+end_src
+
+** basis-view
+
+A =basis-view= is a filtered view of a basis for time-travel queries. It does not copy data; it filters results from the source basis on the fly.
+
+| Slot       | Accessor                | Default                | Description                                         |
+|------------+-------------------------+------------------------+-----------------------------------------------------|
+| source     | =basis-view-source=     | (required)             | The underlying basis containing all datoms          |
+| tx-min     | =basis-view-tx-min=     | 0                      | Minimum tx-id (inclusive) for datoms in this view   |
+| tx-max     | =basis-view-tx-max=     | most-positive-fixnum   | Maximum tx-id (inclusive) for datoms in this view   |
+| history-p  | =basis-view-history-p=  | nil                    | When =t=, include retractions in results            |
+
+The =make-basis-view= function creates a new view:
+
+#+begin_src lisp
+(kairos/transactor:make-basis-view source &key tx-min tx-max history-p)
+#+end_src
+
+A "current" view (the default from =transactor-db=) has =tx-min=0=, =tx-max=latest=, =history-p=nil=. It shows only currently active (non-retracted) datoms.
+
+A datom is visible in a view when:
+- Its =tx-id= is in the range =[tx-min, tx-max]=.
+- If =history-p= is =nil=, it must be an active assertion (=added-p = t=) and not retracted by a later datom in the view's range.
+- If =history-p= is =t=, all datoms (including retractions) are visible.
+
+The =datom-in-view-p= predicate checks whether a specific datom is visible in a view:
+
+#+begin_src lisp
+(kairos/transactor:datom-in-view-p datom view) ;; => T or NIL
+#+end_src
+
+** Transactor accessors
+
+The transactor exposes its internal state through these accessors (all from =kairos/transactor=):
+
+| Accessor              | Description                                                        |
+|-----------------------+--------------------------------------------------------------------|
+| =transactor-db=       | Current published database view (only active datoms)               |
+| =transactor-full-db=  | Full internal basis (all datoms including retractions)             |
+| =transactor-wal=      | Write-ahead log, or =nil= if in-memory                             |
+| =transactor-schema=   | Current schema                                                     |
+| =transactor-indexes=  | Indexes of the full basis (alist of keyword to index)             |
+
+* Database View Functions
+
+These functions (exported from both =kairos= and =kairos/transactor=) create time-travel views of the database.
+
+** db
+
+#+begin_src lisp
+(kairos:db)
+#+end_src
+
+Returns the current database view from =*transactor*=. This is a =basis-view= showing only active (non-retracted) datoms. Signals an error if no transactor is connected.
+
+** db-as-of
+
+#+begin_src lisp
+(kairos:db-as-of tx-id)
+#+end_src
+
+Returns a database view pinned to transaction =tx-id=. The view contains only datoms asserted at or before =tx-id= that were still active (not retracted) at that point in time. This enables time-travel queries without copying data.
+
+#+begin_src lisp
+;; What did the database look like after transaction 3?
+(let ((old-db (kairos:db-as-of 3)))
+  (kairos/transactor:view-lookup-entity old-db 1))
+#+end_src
+
+** db-since
+
+#+begin_src lisp
+(kairos:db-since tx-id)
+#+end_src
+
+Returns a database view containing only datoms asserted after =tx-id=. Useful for incremental queries and change feeds.
+
+** db-history
+
+#+begin_src lisp
+(kairos:db-history)
+#+end_src
+
+Returns a historical view that includes all values ever asserted and all retractions. In a historical view, the same entity/attribute may have multiple values, each tagged with its transaction ID, and retractions are visible as datoms with =added-p = nil=.
+
+#+begin_src lisp
+;; See all values ever asserted for Alice's age
+(let ((hist (kairos:db-history)))
+  (dolist (d (kairos/transactor:view-lookup-entity hist 1))
+    (when (eq (kairos:datom-a d) :person/age)
+      (format t "tx=~A value=~A added=~A~%"
+              (kairos:datom-tx d)
+              (kairos:datom-v d)
+              (kairos/datom:datom-added-p d)))))
+;; => tx=1 value=30 added=T
+;; => tx=2 value=30 added=NIL  (implicit retraction)
+;; => tx=2 value=31 added=T
+#+end_src
+
+** db-basis
+
+#+begin_src lisp
+(kairos:db-basis)
+#+end_src
+
+Returns the current basis token (the =tx-id= of the latest committed transaction). This is a point in database history that can be passed to =db-as-of= or =db-since=.
+
+** db-latest-tx
+
+#+begin_src lisp
+(kairos/transactor:db-latest-tx basis)
+#+end_src
+
+Returns the transaction ID of the most recent transaction in =basis=. Works on both =basis= and =basis-view= objects.
+
+* View-Aware Index Lookups
+
+When querying through a =basis-view= (e.g. from =db-as-of= or =db-history=), use the view-aware lookup functions. These mirror the raw index lookups but filter results through the view's =tx-range= and =history-p= settings. All are exported from =kairos/transactor=.
+
+| Function                   | Description                                                        |
+|---------------------------+--------------------------------------------------------------------|
+| =view-lookup-entity=      | All active datoms for an entity ID visible in the view             |
+| =view-lookup-value=       | All active datoms whose attribute equals a specific value          |
+| =view-lookup-ref=         | All active datoms referencing a given entity ID (reverse ref)      |
+| =view-lookup-attribute=   | All active datoms with a given attribute name                      |
+| =view-scan-datoms=        | All visible datoms in the view (full EAVT scan)                    |
+| =view-range-eavt=         | Range scan of EAVT index for entities in =[e-min, e-max]=          |
+| =view-filter-datoms=      | Filter a list of datoms to only those visible in the view          |
+
+#+begin_src lisp
+(let ((db (kairos:db)))
+  ;; All datoms for entity 1
+  (kairos/transactor:view-lookup-entity db 1)
+
+  ;; All entities with :person/email = "alice@example.com"
+  (kairos/transactor:view-lookup-value db :person/email "alice@example.com")
+
+  ;; All datoms referencing entity 2 (reverse lookup)
+  (kairos/transactor:view-lookup-ref db 2)
+
+  ;; All datoms with :person/name attribute
+  (kairos/transactor:view-lookup-attribute db :person/name)
+
+  ;; Range scan entities 1 through 100
+  (kairos/transactor:view-range-eavt db 1 100))
+#+end_src
+
+* Atomicity, Consistency, and Isolation
+
+Kairos transactions provide the following guarantees:
+
+** Atomicity
+
+A transaction is all-or-nothing. If any datom fails validation, the entire transaction is aborted and no changes are applied. If the body of =with-transaction= signals a condition, all accumulated datoms are discarded.
+
+** Consistency
+
+Every datom is validated against the schema before it is applied. The schema enforces type checking and cardinality rules. Uniqueness constraints are checked during index insertion. The database transitions from one consistent state to another.
+
+** Isolation (snapshot isolation)
+
+Transactions are serialized by the transactor's mutex lock (single-writer semantics). Each transaction sees a consistent snapshot of the database at the point it acquires the lock. The =with-transaction= macro reads from the current basis at the start of its body and commits against the same basis. If another transaction committed in between (in a multi-process deployment), a =transaction-conflict= condition is signaled with a =retry-transaction= restart.
+
+** Durability
+
+When a WAL is configured, each transaction is appended to the WAL and fsync'd before being applied to the in-memory indexes. This ensures that a crash at any point leaves a recoverable log of all committed transactions. On restart, =replay-wal= reads the WAL and rebuilds the indexes.
+
+* Lease Management (Multi-Process Deployments)
+
+In a multi-process deployment, only one transactor holds the leadership lease at a time. The lease ensures that a single writer is active. These functions are exported from =kairos/transactor=.
+
+** acquire-lease
+
+#+begin_src lisp
+(kairos/transactor:acquire-lease transactor &key (timeout 30))
+#+end_src
+
+Attempts to acquire the leadership lease for =transactor=. =timeout= is the lease duration in seconds. Returns =t= if the lease was acquired (either freshly or by renewal), =nil= if another transactor holds a valid (non-expired) lease.
+
+If the existing lease has expired, this function takes over the lease and replays the WAL to recover any transactions committed by the previous holder that may not have been visible.
+
+** renew-lease
+
+#+begin_src lisp
+(kairos/transactor:renew-lease transactor)
+#+end_src
+
+Renews the leadership lease if =transactor= currently holds it. Returns =t= if renewed, =nil= if the transactor does not hold the lease.
+
+** release-lease
+
+#+begin_src lisp
+(kairos/transactor:release-lease transactor)
+#+end_src
+
+Releases the leadership lease held by =transactor=, if any.
+
+** Lease inspection
+
+| Function                    | Description                                              |
+|-----------------------------+----------------------------------------------------------|
+| =transactor-lease=          | Current lease object (a plist), or =nil=                 |
+| =transactor-lease-holder-id=| Unique identifier for this transactor instance           |
+| =transactor-leader-p=       | =t= if this transactor holds a valid (non-expired) lease |
+| =lease-expired-p=           | =t= if the current lease has expired                     |
+| =lease-remaining=           | Seconds remaining on the current lease, or 0             |
+
+* WAL Recovery
+
+** replay-wal
+
+#+begin_src lisp
+(kairos/transactor:replay-wal transactor)
+#+end_src
+
+Reads the WAL and replays all committed transactions into the in-memory indexes. This is called automatically by =make-transactor= when a WAL is provided. After replay, the transactor's full basis and current view are rebuilt.
+
+#+begin_src lisp
+(let ((tx (kairos/transactor:make-transactor
+           :wal (kairos/storage/wal:make-wal "/path/to/wal")
+           :schema *schema*)))
+  ;; WAL is replayed automatically during make-transactor.
+  ;; Call replay-wal manually only if you need to re-sync after
+  ;; an external process wrote to the WAL.
+  (kairos/transactor:replay-wal tx))
+#+end_src
+
+* Edge Cases and Pitfalls
+
+** Retracting a non-existent fact
+
+Retracting a fact that was never asserted inserts a retraction datom into the indexes. This is harmless for current queries (the retraction has no effect since there was no assertion to retract), but the retraction datom is visible in =db-history= views. This is by design: it preserves a complete audit trail.
+
+** Asserting the same value twice for :card-one
+
+Asserting the same (entity, attribute, value) that is already active does not generate an implicit retraction (the transactor checks that the old value differs from the new one). The new assertion datom is inserted with the current transaction ID, effectively updating the "last modified" timestamp for that fact.
+
+** Empty transactions
+
+Calling =transact= with an empty list of datoms still acquires the transactor lock and may consume a transaction ID (if a WAL is configured). The =with-transaction= macro skips the =transact= call entirely if no datoms were accumulated, so no transaction ID is consumed.
+
+** Transaction ID stamping
+
+The transactor overwrites the =tx= slot of every datom in a transaction with the assigned transaction ID. Any =tx= value you set on a datom before calling =transact= is replaced. The =tx= slot on datoms you create should be left at its default (0).
+
+** Mixed assertions and retractions in one transaction
+
+A single transaction can contain both assertions and retractions. They are applied in order: assertions are processed first (including implicit retractions for =:card-one= superseded values), then explicit retractions. All datoms in the transaction receive the same transaction ID.
+
+#+begin_src lisp
+;; In one transaction: add a new friend and remove an old one
+(kairos:transact
+ (list (kairos:make-datom 1 :person/friends 3)           ;; add friend 3
+       (kairos:make-datom 1 :person/friends 2 0 nil)))   ;; remove friend 2
+#+end_src
+
+** In-memory mode (no WAL)
+
+When no WAL is configured (=make-transactor= called without =:wal=), transactions are not durable. The transactor generates monotonic transaction IDs in memory, but a process restart loses all data. This is useful for testing and ephemeral databases.

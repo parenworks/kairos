@@ -1,0 +1,377 @@
+#+title: Storage and Persistence
+
+* Block Store
+
+Kairos stores all data in a block store. The block store manages fixed-size blocks on disk or in memory. Each block is identified by a content-addressed block ID derived from its data.
+
+The =kairos/storage/block= package provides the block store API:
+
+** Block Store Types
+
+| Function                   | Signature                                          | Purpose                                  |
+|----------------------------+----------------------------------------------------+------------------------------------------|
+| =make-file-block-store=      | (make-file-block-store &key path block-size)       | Create a file-backed block store.        |
+| =make-memory-block-store=    | (make-memory-block-store &key block-size)          | Create an in-memory block store.         |
+| =file-block-store=           |                                                   | Type for file-backed block stores.       |
+| =memory-block-store=         |                                                   | Type for in-memory block stores.         |
+| =block-store=                |                                                   | Supertype for all block stores.          |
+
+#+begin_src lisp
+;; File-based block store
+(defparameter *store*
+  (kairos/storage/block:make-file-block-store
+   :path "/data/mydb/blocks/"
+   :block-size kairos/storage/block:*default-block-size*))
+
+;; In-memory block store (for testing)
+(defparameter *mem-store*
+  (kairos/storage/block:make-memory-block-store))
+#+end_src
+
+The variable =kairos/storage/block:*default-block-size*= holds the default block size in bytes.
+
+** Block Store Operations
+
+| Function                   | Signature                                          | Purpose                                  |
+|----------------------------+----------------------------------------------------+------------------------------------------|
+| =block-store-put=            | (block-store-put store data)                      | Store data, returning a block ID.        |
+| =block-store-get=            | (block-store-get store block-id)                  | Read block data by ID.                   |
+| =block-store-get-verified=   | (block-store-get-verified store block-id)         | Read and verify block integrity.         |
+| =block-store-delete=         | (block-store-delete store block-id)               | Delete a block.                          |
+| =block-store-exists-p=       | (block-store-exists-p store block-id)             | Test whether a block exists.             |
+| =block-store-list=           | (block-store-list store)                          | List all block IDs in the store.         |
+| =verify-block=               | (verify-block block)                              | Verify a block's integrity.              |
+
+#+begin_src lisp
+;; Store data and get its block ID
+(defparameter *id* (kairos/storage/block:block-store-put *store* #(1 2 3 4)))
+
+;; Check that the block exists
+(kairos/storage/block:block-store-exists-p *store* *id*)
+;; => t
+
+;; Read the block back
+(kairos/storage/block:block-store-get *store* *id*)
+;; => #(1 2 3 4)
+
+;; Read with integrity verification
+(kairos/storage/block:block-store-get-verified *store* *id*)
+;; => #(1 2 3 4) (signals an error if verification fails)
+
+;; Delete a block
+(kairos/storage/block:block-store-delete *store* *id*)
+
+;; List all blocks
+(kairos/storage/block:block-store-list *store*)
+;; => (#<block-id ...> #<block-id ...> ...)
+#+end_src
+
+** Block IDs
+
+Block IDs are content-addressed. The =kairos/storage/block= package provides functions for working with block IDs:
+
+| Function            | Signature                                  | Purpose                                  |
+|---------------------+--------------------------------------------+------------------------------------------|
+| =make-block-id=       | (make-block-id data)                       | Create a block ID from data.             |
+| =make-block-id%=      | (make-block-id% hash)                      | Create a block ID from a raw hash.       |
+| =block-id=            | (block-id= id1 id2)                        | Test whether two block IDs are equal.    |
+| =block-id-hash=       | (block-id-hash block-id)                   | Get the raw hash of a block ID.          |
+| =block-id-string=     | (block-id-string block-id)                 | Get a string representation.             |
+
+#+begin_src lisp
+(defparameter *id* (kairos/storage/block:make-block-id #(1 2 3 4)))
+
+(kairos/storage/block:block-id-string *id*)
+;; => "a1b2c3d4..."
+
+(kairos/storage/block:block-id-hash *id*)
+;; => #<hash ...>
+
+(kairos/storage/block:block-id= *id* *id*)
+;; => t
+#+end_src
+
+** Block Structure
+
+A block contains both data and metadata. The =kairos/storage/block= package exposes accessors:
+
+| Function          | Signature                        | Purpose                                  |
+|-------------------+----------------------------------+------------------------------------------|
+| =block-id=          | (block-id block)                 | Get the block ID of a block.             |
+| =block-data=        | (block-data block)               | Get the raw data of a block.             |
+| =block-corruption=  | (block-corruption block)         | Get corruption status (nil if clean).    |
+
+#+begin_src lisp
+(let ((block (kairos/storage/block:block-store-get *store* *id*)))
+  (kairos/storage/block:block-id block)
+  (kairos/storage/block:block-data block)
+  (kairos/storage/block:block-corruption block))
+;; => nil (no corruption)
+#+end_src
+
+* Write-Ahead Log (WAL)
+
+Every transaction is appended to the write-ahead log before being applied to indexes. This ensures durability: if the process crashes, the WAL can be replayed to restore the database to a consistent state.
+
+The =kairos/storage/wal= package provides the WAL API:
+
+| Function          | Signature                                  | Purpose                                  |
+|-------------------+--------------------------------------------+------------------------------------------|
+| =make-wal=          | (make-wal &key path)                       | Create or open a WAL.                    |
+| =wal-append=        | (wal-append wal tx-record)                 | Append a transaction record.             |
+| =wal-read=          | (wal-read wal)                             | Read all transaction records.            |
+| =wal-read-from=     | (wal-read-from wal position)               | Read records from a position onward.     |
+| =wal-sync=          | (wal-sync wal)                             | Flush the WAL to disk (fsync).           |
+| =wal-close=         | (wal-close wal)                            | Close the WAL.                           |
+| =wal-path=          | (wal-path wal)                             | Get the file path of the WAL.            |
+| =wal-position=      | (wal-position wal)                         | Get the current append position.         |
+
+#+begin_src lisp
+(defparameter *wal* (kairos/storage/wal:make-wal :path "/data/mydb/wal.log"))
+
+;; Append a transaction record
+(kairos/storage/wal:wal-append *wal* *tx-record*)
+
+;; Flush to disk for durability
+(kairos/storage/wal:wal-sync *wal*)
+
+;; Read all transaction records
+(kairos/storage/wal:wal-read *wal*)
+;; => (#<tx-record 1> #<tx-record 2> ...)
+
+;; Read from a specific position (for incremental recovery)
+(kairos/storage/wal:wal-read-from *wal* 1024)
+
+;; Inspect the WAL path
+(kairos/storage/wal:wal-path *wal*)
+;; => "/data/mydb/wal.log"
+
+;; Get the current append position
+(kairos/storage/wal:wal-position *wal*)
+;; => 2048
+
+;; Close the WAL
+(kairos/storage/wal:wal-close *wal*)
+#+end_src
+
+** Transaction Records
+
+Each WAL entry is a transaction record. The =kairos/storage/wal= package provides accessors:
+
+| Function              | Signature                          | Purpose                                  |
+|-----------------------+------------------------------------+------------------------------------------|
+| =tx-record=             |                                   | Type for transaction records.            |
+| =tx-record-id=          | (tx-record-id record)             | Get the transaction ID.                  |
+| =tx-record-datoms=      | (tx-record-datoms record)         | Get the list of datoms.                  |
+| =tx-record-timestamp=   | (tx-record-timestamp record)      | Get the timestamp.                       |
+
+#+begin_src lisp
+(let ((rec (first (kairos/storage/wal:wal-read *wal*))))
+  (kairos/storage/wal:tx-record-id rec)         ;; => 1
+  (kairos/storage/wal:tx-record-datoms rec)     ;; => (#<datom ...>)
+  (kairos/storage/wal:tx-record-timestamp rec)) ;; => 3829473847
+#+end_src
+
+* WAL Recovery
+
+On startup, if a WAL file exists, Kairos replays it to restore any transactions that were committed but not yet flushed to the index files. Recovery happens automatically when you call =kairos:connect=:
+
+#+begin_src lisp
+(kairos:connect "/data/mydb")
+;; Logs: "Replaying WAL: 3 transactions recovered"
+#+end_src
+
+The recovery process reads each transaction record from the WAL using =wal-read=, applies the datoms to the indexes, and advances the transaction ID counter. Records that were partially written (due to a crash mid-append) are detected and truncated.
+
+* B-trees
+
+The B-tree is the core persistent data structure used for indexes. The =kairos/storage/btree= package provides both mutable and persistent B-tree implementations. See the [[file:06-indexes.org][Indexes]] chapter for the full B-tree API.
+
+#+begin_src lisp
+;; Create a B-tree backed by a block store
+(defparameter *tree* (kairos/storage/btree:make-btree
+                      :order 128
+                      :store *store*))
+
+(setf *tree* (kairos/storage/btree:btree-insert *tree* 1 "Alice"))
+(kairos/storage/btree:btree-lookup *tree* 1)
+;; => "Alice"
+
+(kairos/storage/btree:btree-range *tree* 1 100)
+;; => (("Alice"))
+
+(setf *tree* (kairos/storage/btree:btree-delete *tree* 1))
+(kairos/storage/btree:btree-empty-p *tree*)
+;; => t
+#+end_src
+
+For snapshot isolation, use the persistent B-tree (=pbtree=) variant, which shares structure across versions:
+
+#+begin_src lisp
+(defparameter *pb* (kairos/storage/btree:make-pbtree :order 128 :store *store*))
+(setf *pb* (kairos/storage/btree:pbtree-insert *pb* 1 "Alice"))
+(defparameter *snap* (kairos/storage/btree:pbtree-snapshot *pb*))
+(setf *pb* (kairos/storage/btree:pbtree-insert *pb* 2 "Bob"))
+
+(kairos/storage/btree:pbtree-lookup *snap* 2)  ;; => nil
+(kairos/storage/btree:pbtree-lookup *pb* 2)    ;; => "Bob"
+#+end_src
+
+* Compaction
+
+Over time, the WAL grows and old blocks become stale. Compaction packs datoms efficiently and reclaims unused storage. The =kairos/compact= package provides the compaction API:
+
+** Datom Packing
+
+Datoms are packed into a compact binary representation for storage efficiency. The =kairos/compact= package provides functions for packing and unpacking:
+
+| Function                  | Signature                                          | Purpose                                  |
+|---------------------------+----------------------------------------------------+------------------------------------------|
+| =pack-datom=                | (pack-datom datom)                                | Pack a single datom into bytes.          |
+| =unpack-datom=              | (unpack-datom packed)                             | Unpack bytes into a datom.               |
+| =pack-datom-batch=          | (pack-datom-batch datoms)                         | Pack a list of datoms.                   |
+| =unpack-datom-batch=        | (unpack-datom-batch packed)                       | Unpack a batch of datoms.                |
+
+#+begin_src lisp
+;; Pack a single datom
+(defparameter *packed* (kairos/compact:pack-datom
+                        (kairos:make-datom 1 :person/name "Alice")))
+
+;; Unpack it back
+(kairos/compact:unpack-datom *packed*)
+;; => #<datom 1 :person/name "Alice">
+
+;; Pack and unpack a batch
+(defparameter *batch* (kairos/compact:pack-datom-batch
+                       (list (kairos:make-datom 1 :person/name "Alice")
+                             (kairos:make-datom 2 :person/name "Bob"))))
+(kairos/compact:unpack-datom-batch *batch*)
+;; => (#<datom 1 ...> #<datom 2 ...>)
+#+end_src
+
+** Datom Arrays
+
+For sorting and manipulating batches of datoms, the =kairos/compact= package provides a datom array type:
+
+| Function                  | Signature                                          | Purpose                                  |
+|---------------------------+----------------------------------------------------+------------------------------------------|
+| =make-datom-array=          | (make-datom-array &optional capacity)             | Create an empty datom array.             |
+| =datom-array-push=          | (datom-array-push array datom)                    | Append a datom to the array.             |
+| =datom-array-get=           | (datom-array-get array index)                     | Get a datom by index.                    |
+| =datom-array-sort=          | (datom-array-sort array &key key)                 | Sort the array in place.                 |
+| =datom-array-length=        | (datom-array-length array)                        | Get the number of datoms.                |
+| =datom-array-from-packed=   | (datom-array-from-packed packed)                  | Create an array from packed data.        |
+| =datom-array-to-packed=     | (datom-array-to-packed array)                     | Pack an array into bytes.                |
+
+#+begin_src lisp
+(defparameter *arr* (kairos/compact:make-datom-array 100))
+
+(kairos/compact:datom-array-push *arr* (kairos:make-datom 2 :person/name "Bob"))
+(kairos/compact:datom-array-push *arr* (kairos:make-datom 1 :person/name "Alice"))
+
+(kairos/compact:datom-array-length *arr*)
+;; => 2
+
+;; Sort by entity ID
+(kairos/compact:datom-array-sort *arr*)
+
+(kairos/compact:datom-array-get *arr* 0)
+;; => #<datom 1 :person/name "Alice">
+
+;; Convert to and from packed form
+(defparameter *packed* (kairos/compact:datom-array-to-packed *arr*))
+(defparameter *arr2* (kairos/compact:datom-array-from-packed *packed*))
+#+end_src
+
+* Backup and Restore
+
+Kairos supports online backups. The =kairos/backup= package provides the backup API:
+
+| Function          | Signature                              | Purpose                                  |
+|-------------------+----------------------------------------+------------------------------------------|
+| =backup-to-file=    | (backup-to-file db path)              | Create a backup file from a database.    |
+| =restore-from-file= | (restore-from-file path target)       | Restore a database from a backup file.   |
+
+The constants =kairos/backup:+backup-version+= and =kairos/backup:+backup-magic+= identify the backup file format:
+
+#+begin_src lisp
+kairos/backup:+backup-version+
+;; => 1
+
+kairos/backup:+backup-magic+
+;; => "KAIROS-BACKUP"
+#+end_src
+
+#+begin_src lisp
+;; Create a backup
+(kairos/backup:backup-to-file (kairos:db) "/backup/mydb-snapshot.bak")
+
+;; Restore from backup
+(kairos/backup:restore-from-file "/backup/mydb-snapshot.bak" "/data/mydb-restored/")
+#+end_src
+
+Backups are consistent snapshots that can be taken while the database is running. The backup process reads datoms from the current indexes and writes them to a single file with the backup magic header and version number. On restore, the file is validated against the magic header and version before datoms are loaded into a new database.
+
+* Cache
+
+The block store and B-tree nodes use an LRU cache to avoid redundant reads. The =kairos/cache= package provides the cache API. See the [[file:06-indexes.org][Indexes]] chapter for the full cache API.
+
+#+begin_src lisp
+(defparameter *cache* (kairos/cache:make-cache :capacity 1024))
+
+(kairos/cache:cache-put *cache* :block-42 #(data ...))
+(kairos/cache:cache-get *cache* :block-42)
+;; => #(data ...)
+
+(kairos/cache:cache-stats *cache*)
+;; => (:hits 1 :misses 0 :hit-rate 1.0)
+
+(kairos/cache:cache-evict *cache* :block-42)
+(kairos/cache:cache-clear *cache*)
+(kairos/cache:reset-cache-stats *cache*)
+#+end_src
+
+* Connection and Lifecycle
+
+The =kairos:connect= and =kairos:disconnect= functions manage the database lifecycle:
+
+#+begin_src lisp
+;; Connect to a database (creates it if it does not exist)
+(kairos:connect "/data/mydb")
+
+;; Disconnect and flush all pending writes
+(kairos:disconnect)
+#+end_src
+
+On connect, the block store is opened, the WAL is replayed if present, and indexes are loaded into memory. On disconnect, the WAL is synced, indexes are flushed, and the block store is closed.
+
+* Edge Cases
+
+** Block Corruption
+
+If a block fails integrity verification, =block-store-get-verified= signals an error. The =block-corruption= accessor on the block object returns non-nil for corrupted blocks:
+
+#+begin_src lisp
+(handler-case
+    (kairos/storage/block:block-store-get-verified *store* *id*)
+  (kairos:kairos-error (c)
+    (format t "Block corrupted: ~A~%" c)))
+#+end_src
+
+** WAL Recovery with Partial Records
+
+If the process crashes mid-append, the WAL may contain a partially written record at the end. The recovery process detects this by checking the record length and checksum. The partial record is truncated, and recovery proceeds with the complete records before it.
+
+** Empty Block Store
+
+A freshly created block store has no blocks. =block-store-list= returns an empty list, and =block-store-exists-p= returns nil for any block ID:
+
+#+begin_src lisp
+(defparameter *new-store* (kairos/storage/block:make-memory-block-store))
+(kairos/storage/block:block-store-list *new-store*)
+;; => nil
+#+end_src
+
+** Backup Version Mismatch
+
+If you attempt to restore from a backup file with an incompatible version, =restore-from-file= signals a =kairos:kairos-error=. Always check =+backup-version+= when migrating between Kairos versions.

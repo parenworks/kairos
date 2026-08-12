@@ -1,0 +1,445 @@
+#+title: Schema Definition
+
+The schema is the heart of a Kairos database. It defines the attributes that entities can have, including their value types, cardinality, uniqueness constraints, indexing, and history retention. Every datom that flows through the transactor is validated against the schema before it is committed.
+
+The schema layer lives in the =kairos/schema= package. The =kairos= public package re-exports the =defattribute= and =defschema= macros for convenience, but the full set of schema operations (lookups, registration, validation, coercion, serialization) is only available from =kairos/schema= directly.
+
+* The attribute Class
+
+An attribute is a CLOS metaobject describing one property that entities can have. Attributes are the "columns" of the EAV model: each attribute declares its value type, cardinality, uniqueness, indexing, and history retention.
+
+The =attribute= class is defined in =kairos/schema= and has the following slots:
+
+| Slot         | Accessor                  | Initarg       | Default      | Description                                                       |
+|--------------+---------------------------+---------------+--------------+-------------------------------------------------------------------|
+| name         | =attribute-name=          | :name         | (required)   | Keyword naming the attribute, e.g. =:person/name=                 |
+| type         | =attribute-type=          | :type         | (required)   | Value type keyword (see [[*Value Types][Value Types]] below)         |
+| cardinality  | =attribute-cardinality=   | :cardinality  | (required)   | =+card-one+= or =+card-many+=                                     |
+| unique       | =attribute-unique=        | :unique       | =nil=        | =nil=, =:identity=, or =:unique=                                  |
+| indexed      | =attribute-indexed=       | :indexed      | =t=          | When =t=, included in the AVET index for value lookups            |
+| history      | =attribute-history=       | :history      | =t=          | When =t=, historical values are retained for as-of queries        |
+| doc          | =attribute-doc=           | :doc          | =""=         | Human-readable documentation string                               |
+
+All slot readers are exported from =kairos/schema=. The =attribute-p= predicate (also from =kairos/schema=) tests whether a schema defines a given attribute name.
+
+** Creating attribute instances
+
+You can create an =attribute= instance directly with =make-instance=:
+
+#+begin_src lisp
+(make-instance 'kairos/schema:attribute
+               :name :person/email
+               :type :db.type/string
+               :cardinality :db.card/one
+               :unique :identity
+               :doc "Unique email address")
+#+end_src
+
+In practice, you will usually use the =defattribute= macro instead (see below).
+
+* The defattribute Macro
+
+The =defattribute= macro is the primary way to define attribute instances. It is exported from the =kairos= package and expands into a =make-instance= call on =kairos/schema:attribute=.
+
+Signature:
+
+#+begin_src lisp
+(kairos:defattribute name type &optional (cardinality :db.card/one) &rest keys)
+#+end_src
+
+Arguments:
+
+| Argument     | Required? | Description                                                        |
+|--------------+-----------+--------------------------------------------------------------------|
+| =name=       | yes       | Keyword symbol naming the attribute (e.g. =:person/name=)          |
+| =type=       | yes       | Value type keyword (e.g. =:db.type/string=)                        |
+| =cardinality=| no        | =:db.card/one= (default) or =:db.card/many=                        |
+| =keys=       | no        | Remaining keyword arguments passed to =make-instance=              |
+
+The =keys= rest argument accepts any initarg that =attribute= understands: =:unique=, =:doc=, =:indexed=, and =:history=.
+
+The macro returns an =attribute= instance. It does not register the attribute in any schema; you must do that separately (see [[*The Schema Object][The Schema Object]]).
+
+#+begin_src lisp
+;; Define a :card-one string attribute with documentation
+(kairos:defattribute :person/name :db.type/string :db.card/one
+  :doc "A person's full name")
+;; => #<ATTRIBUTE :PERSON/NAME :db.type/string :db.card/one>
+
+;; Define a :card-one string attribute with :identity uniqueness
+(kairos:defattribute :person/email :db.type/string :db.card/one
+  :unique :identity
+  :doc "Unique email address")
+
+;; Define a :card-many ref attribute (no optional keys needed)
+(kairos:defattribute :person/friends :db.type/ref :db.card/many)
+#+end_src
+
+The macro translates the =type= and =cardinality= keyword arguments into their constant variable equivalents (=+type-string+=, =+card-one+=, etc.) before passing them to =make-instance=. You can pass either form; both work identically.
+
+* Value Types
+
+Kairos supports eight value types. Each is identified by a keyword and has a corresponding constant variable exported from =kairos/schema=:
+
+| Keyword             | Constant              | Lisp Type                  | Description                          |
+|---------------------+-----------------------+----------------------------+--------------------------------------|
+| =:db.type/string=   | =+type-string+=       | string                     | UTF-8 text                           |
+| =:db.type/integer=  | =+type-integer+=      | integer                    | Signed 64-bit integer                |
+| =:db.type/float=    | =+type-float+=        | double-float               | IEEE 754 double-precision float      |
+| =:db.type/instant=  | =+type-instant+=      | integer                    | Milliseconds since Unix epoch        |
+| =:db.type/uuid=     | =+type-uuid+=         | string                     | UUID stored as string                |
+| =:db.type/ref=      | =+type-ref+=          | (unsigned-byte 64)         | Reference to another entity ID       |
+| =:db.type/boolean=  | =+type-boolean+=      | boolean                    | True or false                        |
+| =:db.type/bytes=    | =+type-bytes+=        | (vector (unsigned-byte 8)) | Binary octet vector                  |
+
+The =*type-db*= parameter (exported from =kairos/schema=) maps each type keyword to its Common Lisp type specifier:
+
+#+begin_src lisp
+kairos/schema:*type-db*
+;; => (:db.type/string STRING
+;;     :db.type/integer INTEGER
+;;     :db.type/float FLOAT
+;;     :db.type/instant INTEGER
+;;     :db.type/uuid STRING
+;;     :db.type/ref (UNSIGNED-BYTE 64)
+;;     :db.type/boolean BOOLEAN
+;;     :db.type/bytes (VECTOR (UNSIGNED-BYTE 8)))
+#+end_src
+
+* Cardinality
+
+Cardinality controls how many active values an entity can have for a given attribute. The =kairos/schema= package exports two constants:
+
+| Constant       | Keyword         | Description                                          |
+|----------------+-----------------+------------------------------------------------------|
+| =+card-one+=   | =:db.card/one=  | At most one active value per entity                  |
+| =+card-many+=  | =:db.card/many= | Multiple active values per entity (set semantics)    |
+
+The =*cardinality-db*= parameter maps cardinality keywords to internal tags:
+
+#+begin_src lisp
+kairos/schema:*cardinality-db*
+;; => (:db.card/one :one :db.card/many :many)
+#+end_src
+
+** :db.card/one behavior
+
+For =:db.card/one= attributes, asserting a new value on an entity that already has a value for that attribute automatically generates an implicit retraction for the old value. You do not need to manually retract. The transactor handles this during =apply-transaction= (see the Transactions chapter).
+
+** :db.card/many behavior
+
+For =:db.card/many= attributes, each assertion adds a new value without retracting existing ones. The attribute behaves as a set: duplicate values are ignored by the index. To remove a specific value, you must explicitly retract it with a datom whose =added-p= is =nil=.
+
+* Uniqueness Constraints
+
+The =unique= slot on an attribute controls how duplicate values are handled. It accepts three values:
+
+| Value       | Behavior                                                                                          |
+|-------------+---------------------------------------------------------------------------------------------------|
+| =nil=       | No uniqueness constraint. Multiple entities can share the same value.                             |
+| =:identity= | Upsert semantics. Asserting a value that already exists for this attribute merges into the existing entity. Useful for natural keys like email addresses. |
+| =:unique=   | Strict uniqueness. Asserting a duplicate value signals an error. Useful for enforced uniqueness without upsert semantics. |
+
+#+begin_src lisp
+;; :identity - upsert on duplicate email
+(kairos:defattribute :person/email :db.type/string :db.card/one
+  :unique :identity)
+
+;; :unique - error on duplicate username
+(kairos:defattribute :account/username :db.type/string :db.card/one
+  :unique :unique)
+#+end_src
+
+* Indexing and History
+
+Two additional slots control storage behavior:
+
+** indexed
+
+When =indexed= is =t= (the default), the attribute is included in the AVET index, which supports efficient value lookups ("which entities have this value for this attribute?"). Setting =indexed= to =nil= saves space for attributes that will never be looked up by value (e.g. free-text content fields).
+
+#+begin_src lisp
+;; A large text field that will never be searched by value
+(kairos:defattribute :article/body :db.type/string :db.card/one
+  :indexed nil)
+#+end_src
+
+** history
+
+When =history= is =t= (the default), all historical values of the attribute are retained in the indexes. This enables =db-as-of=, =db-since=, and =db-history= queries to see past values. Setting =history= to =nil= causes the transactor to keep only the current value, saving storage for attributes where history is not needed.
+
+#+begin_src lisp
+;; A transient flag where history does not matter
+(kairos:defattribute :session/active :db.type/boolean :db.card/one
+  :history nil)
+#+end_src
+
+* The Schema Object
+
+A schema is a collection of attribute definitions. The =schema= class (from =kairos/schema=) holds a hash table mapping attribute name keywords to =attribute= objects.
+
+** make-schema
+
+#+begin_src lisp
+(kairos/schema:make-schema &rest attributes)
+#+end_src
+
+Creates a new =schema= containing the given =attribute= instances. Each attribute is registered by name.
+
+#+begin_src lisp
+(defvar *schema*
+  (kairos/schema:make-schema
+   (kairos:defattribute :person/name :db.type/string :db.card/one
+     :doc "Full name")
+   (kairos:defattribute :person/email :db.type/string :db.card/one
+     :unique :identity)
+   (kairos:defattribute :person/age :db.type/integer :db.card/one)
+   (kairos:defattribute :person/friends :db.type/ref :db.card/many)))
+#+end_src
+
+** register-attribute
+
+#+begin_src lisp
+(kairos/schema:register-attribute schema attribute)
+#+end_src
+
+Adds or replaces an =attribute= in =schema=. If an attribute with the same name already exists, it is replaced. This is how you add attributes to a schema at runtime.
+
+#+begin_src lisp
+;; Add a new attribute to an existing schema
+(kairos/schema:register-attribute *schema*
+  (kairos:defattribute :person/phone :db.type/string :db.card/one))
+#+end_src
+
+** unregister-attribute
+
+#+begin_src lisp
+(kairos/schema:unregister-attribute schema name)
+#+end_src
+
+Removes the attribute named =name= from =schema=. Returns =t= if an attribute was removed, =nil= if it was not present.
+
+#+begin_src lisp
+(kairos/schema:unregister-attribute *schema* :person/phone) ;; => T
+(kairos/schema:unregister-attribute *schema* :person/phone) ;; => NIL (already removed)
+#+end_src
+
+** schema-attribute
+
+#+begin_src lisp
+(kairos/schema:schema-attribute schema name)
+#+end_src
+
+Returns the =attribute= named =name= in =schema=, or =nil= if not found. The second return value (from the underlying =gethash=) indicates whether the attribute was found, which distinguishes a missing attribute from one whose value slots are =nil=.
+
+#+begin_src lisp
+(kairos/schema:schema-attribute *schema* :person/name)
+;; => #<ATTRIBUTE :PERSON/NAME :db.type/string :db.card/one>, T
+
+(kairos/schema:schema-attribute *schema* :person/missing)
+;; => NIL, NIL
+#+end_src
+
+** schema-attributes
+
+#+begin_src lisp
+(kairos/schema:schema-attributes schema)
+#+end_src
+
+Returns the hash table mapping attribute name keywords to =attribute= objects. You can iterate over it with =maphash= or =loop=:
+
+#+begin_src lisp
+(maphash (lambda (name attr)
+           (format t "~A: ~A ~A~%"
+                   name
+                   (kairos/schema:attribute-type attr)
+                   (kairos/schema:attribute-cardinality attr)))
+         (kairos/schema:schema-attributes *schema*))
+#+end_src
+
+** attribute-p
+
+#+begin_src lisp
+(kairos/schema:attribute-p schema name)
+#+end_src
+
+Returns =t= if =schema= defines an attribute named =name=. This is a convenience wrapper around =schema-attribute= that checks the second return value.
+
+#+begin_src lisp
+(kairos/schema:attribute-p *schema* :person/name)  ;; => T
+(kairos/schema:attribute-p *schema* :person/phone) ;; => NIL
+#+end_src
+
+* The defschema Macro
+
+For convenience, you can define an entire schema at once with the =defschema= macro (exported from =kairos=).
+
+Signature:
+
+#+begin_src lisp
+(kairos:defschema &body attributes)
+#+end_src
+
+Each element of =attributes= is a list whose elements are passed to =defattribute=. The macro expands into a =make-schema= call with each attribute wrapped in =defattribute=.
+
+#+begin_src lisp
+(kairos:defschema
+  (:person/name :db.type/string :db.card/one :doc "Full name")
+  (:person/email :db.type/string :db.card/one :unique :identity)
+  (:person/age :db.type/integer :db.card/one)
+  (:person/friends :db.type/ref :db.card/many)
+  (:company/name :db.type/string :db.card/one)
+  (:company/employees :db.type/ref :db.card/many))
+#+end_src
+
+This is equivalent to:
+
+#+begin_src lisp
+(kairos/schema:make-schema
+ (kairos:defattribute :person/name :db.type/string :db.card/one :doc "Full name")
+ (kairos:defattribute :person/email :db.type/string :db.card/one :unique :identity)
+ (kairos:defattribute :person/age :db.type/integer :db.card/one)
+ (kairos:defattribute :person/friends :db.type/ref :db.card/many)
+ (kairos:defattribute :company/name :db.type/string :db.card/one)
+ (kairos:defattribute :company/employees :db.type/ref :db.card/many))
+#+end_src
+
+The returned =schema= object can be passed to =connect= via the =:schema= keyword argument:
+
+#+begin_src lisp
+(kairos:connect "/path/to/db"
+  :schema (kairos:defschema
+            (:person/name :db.type/string :db.card/one :doc "Full name")
+            (:person/email :db.type/string :db.card/one :unique :identity)))
+#+end_src
+
+* Value Validation and Coercion
+
+The schema layer provides two functions for checking and converting values against attribute declarations.
+
+** value-conforms-p
+
+#+begin_src lisp
+(kairos/schema:value-conforms-p attribute value)
+#+end_src
+
+Returns =t= if =value= conforms to =attribute='s type and cardinality. For =:card-one= attributes, =value= must be a scalar of the correct type. For =:card-many= attributes, =value= can be either a scalar (a single value being asserted) or a sequence (multiple values asserted at once); each element must conform to the attribute's value type.
+
+#+begin_src lisp
+(let ((age-attr (kairos/schema:schema-attribute *schema* :person/age))
+      (friends-attr (kairos/schema:schema-attribute *schema* :person/friends)))
+  (kairos/schema:value-conforms-p age-attr 30)       ;; => T
+  (kairos/schema:value-conforms-p age-attr "30")     ;; => NIL (string is not integer)
+  (kairos/schema:value-conforms-p friends-attr 2)    ;; => T (single ref)
+  (kairos/schema:value-conforms-p friends-attr '(2 3))) ;; => T (list of refs)
+#+end_src
+
+Note: strings are not treated as sequences by =value-conforms-p=. A string value for a =:card-many= attribute is checked as a scalar, not decomposed into characters.
+
+** coerce-value
+
+#+begin_src lisp
+(kairos/schema:coerce-value attribute value)
+#+end_src
+
+Attempts to coerce =value= to =attribute='s declared type. If the value already conforms, it is returned as-is. If a lossless conversion is possible, the coerced value is returned as the first value and =t= as the second. If conversion is not possible, a =type-mismatch= condition is signaled with a =coerce-value= restart.
+
+Coercion is lossless only: the conversion must not lose information.
+
+| Target Type        | Accepted Source Types                          |
+|--------------------+------------------------------------------------|
+| =:db.type/string=  | integer, float, symbol, boolean               |
+| =:db.type/integer= | string (if parseable), float (if integral)     |
+| =:db.type/float=   | integer, string (if parseable)                 |
+| =:db.type/boolean= | string ("true"/"false"), integer (0/1)         |
+| =:db.type/ref=     | integer (if unsigned 64-bit)                   |
+
+#+begin_src lisp
+(let ((age-attr (kairos/schema:schema-attribute *schema* :person/age)))
+  (kairos/schema:coerce-value age-attr "30"))
+;; => 30, T  (coerced string to integer)
+
+(let ((name-attr (kairos/schema:schema-attribute *schema* :person/name)))
+  (kairos/schema:coerce-value name-attr 42))
+;; => "42", T  (coerced integer to string)
+#+end_src
+
+When coercion fails, a =type-mismatch= condition (a subtype of =kairos-error=) is signaled. The =coerce-value= restart is available but requires a thunk from the caller; in practice, you handle the condition and provide your own recovery logic.
+
+* Schema Serialization
+
+Schemas can be serialized to and from octet vectors for persistent storage. These functions are exported from =kairos/schema=.
+
+** encode-attribute
+
+#+begin_src lisp
+(kairos/schema:encode-attribute attribute)
+#+end_src
+
+Encodes a single =attribute= into an octet vector. The encoding format is:
+
+- 4 bytes: attribute name length (uint32, big-endian)
+- N bytes: attribute name (UTF-8)
+- 4 bytes: type name length (uint32)
+- N bytes: type name (UTF-8)
+- 4 bytes: cardinality name length (uint32)
+- N bytes: cardinality name (UTF-8)
+- 1 byte: unique (0=nil, 1=:identity, 2=:unique)
+- 1 byte: indexed (0 or 1)
+- 1 byte: history (0 or 1)
+- 4 bytes: doc string length (uint32)
+- N bytes: doc string (UTF-8)
+
+** decode-attribute
+
+#+begin_src lisp
+(kairos/schema:decode-attribute octets &optional (offset 0))
+#+end_src
+
+Decodes an =attribute= from =octets= starting at =offset=. Returns two values: the =attribute= instance and the new offset.
+
+#+begin_src lisp
+(let* ((attr (kairos:defattribute :person/name :db.type/string :db.card/one
+              :doc "Full name"))
+       (encoded (kairos/schema:encode-attribute attr)))
+  (kairos/schema:decode-attribute encoded))
+;; => #<ATTRIBUTE :PERSON/NAME :db.type/string :db.card/one>, <new-offset>
+#+end_src
+
+** encode-schema
+
+#+begin_src lisp
+(kairos/schema:encode-schema schema)
+#+end_src
+
+Encodes an entire =schema= into a single octet vector. The format is a 4-byte attribute count (uint32) followed by the concatenated encodings of each attribute.
+
+** decode-schema
+
+#+begin_src lisp
+(kairos/schema:decode-schema octets &optional (offset 0))
+#+end_src
+
+Decodes a =schema= from =octets=. Returns two values: the =schema= and the new offset. Each attribute is decoded and registered into the returned schema.
+
+#+begin_src lisp
+(let* ((schema (kairos:defschema
+                 (:person/name :db.type/string :db.card/one)
+                 (:person/age :db.type/integer :db.card/one)))
+       (encoded (kairos/schema:encode-schema schema))
+       (decoded (kairos/schema:decode-schema encoded)))
+  (kairos/schema:attribute-p decoded :person/name)) ;; => T
+#+end_src
+
+* Schema Evolution
+
+Schemas are mutable within a transactor session. You can add new attributes at runtime via =register-attribute= without restarting the database. However, a committed schema is part of the database's history and can be queried as-of any transaction.
+
+For production schema changes that require more than adding new attributes (renaming, removing, backfilling data), use the migration tools described in the Migrations chapter. The =kairos/migration= package provides =make-add-attribute-migration=, =make-remove-attribute-migration=, =make-rename-attribute-migration=, and =make-backfill-migration= for structured schema evolution.
+
+** Edge cases
+
+- Replacing an attribute with =register-attribute= changes the definition for future transactions, but datoms already committed under the old definition remain unchanged in the indexes. Time-travel queries will see the old schema at past basis points.
+- Removing an attribute with =unregister-attribute= prevents new datoms from using it, but existing datoms for that attribute remain in the indexes. They are still visible through =db-history= and direct index access.
+- There is no built-in validation that a new attribute definition is compatible with existing data. If you change an attribute's type from =:db.type/integer= to =:db.type/string=, existing integer values in the indexes will not be coerced. Use a migration to backfill data when changing types.
+- The =attribute= class does not enforce that =unique= is one of =nil=, =:identity=, or =:unique=. Passing an unrecognized value will be stored as-is but the transactor's uniqueness checking only recognizes these three values.

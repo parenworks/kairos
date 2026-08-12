@@ -75,14 +75,16 @@ Returns T if an attribute was removed, NIL if it was not present."
 
 (defun value-conforms-p (attribute value)
   "Return T if VALUE conforms to ATTRIBUTE's type and cardinality.
-For :CARD-MANY attributes, VALUE must be a sequence where each element
-conforms to the attribute's value type.  For :CARD-ONE, VALUE must be
-a scalar of the correct type."
+For :CARD-MANY attributes, VALUE can be either a scalar (a single
+value being asserted) or a sequence (multiple values asserted at
+once).  Each element must conform to the attribute's value type.
+For :CARD-ONE, VALUE must be a scalar of the correct type."
   (let ((type (attribute-type attribute))
         (card (attribute-cardinality attribute)))
     (if (eq card :db.card/many)
-        (and (sequence-p value)
-             (every (lambda (v) (value-type-p type v)) value))
+        (if (sequence-p value)
+            (every (lambda (v) (value-type-p type v)) value)
+            (value-type-p type value))
         (value-type-p type value))))
 
 (defun sequence-p (x)

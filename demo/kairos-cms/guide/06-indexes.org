@@ -1,0 +1,327 @@
+#+title: Indexes
+
+* Four Indexes
+
+Kairos maintains four indexes for efficient access from different access patterns. Each index stores datoms sorted by a different key ordering. All four indexes are updated atomically within every transaction, so they are always consistent with each other.
+
+** EAVT (Entity, Attribute, Value, Transaction)
+
+The primary index. Sorted by entity ID first, then attribute, then value, then transaction. Use this when you know the entity ID and want to look up its attributes.
+
+The =kairos/index/eavt= package provides the EAVT API:
+
+| Function            | Signature                                          | Purpose                                  |
+|---------------------+----------------------------------------------------+------------------------------------------|
+| =make-eavt-index=     | (make-eavt-index)                                  | Create an empty EAVT index.              |
+| =eavt-insert=         | (eavt-insert index datom)                          | Insert a datom into the index.           |
+| =eavt-remove=         | (eavt-remove index datom)                          | Remove a datom from the index.           |
+| =eavt-search=         | (eavt-search index e &optional a v)                | Search for datoms matching e, a, v.      |
+| =eavt-range=          | (eavt-range index e-start e-end &optional a)       | Range scan of datoms between entities.   |
+| =eavt-lookup-entity=  | (eavt-lookup-entity index e)                       | Get all datoms for a given entity.       |
+| =eavt-empty-p=        | (eavt-empty-p index)                               | Test whether the index is empty.         |
+
+#+begin_src lisp
+;; Get all datoms for entity 1
+(kairos/index/eavt:eavt-search index 1)
+
+;; Get datoms for entity 1, attribute :person/name
+(kairos/index/eavt:eavt-search index 1 :person/name)
+
+;; Get all datoms for entity 1 using the lookup function
+(kairos/index/eavt:eavt-lookup-entity index 1)
+
+;; Range scan: all datoms for entities 1 through 10
+(kairos/index/eavt:eavt-range index 1 10)
+
+;; Range scan: :person/name datoms for entities 1 through 10
+(kairos/index/eavt:eavt-range index 1 10 :person/name)
+#+end_src
+
+** AEVT (Attribute, Entity, Value, Transaction)
+
+Sorted by attribute first, then entity, then value. Use this when you want all entities that have a particular attribute, regardless of value.
+
+The =kairos/index/aevt= package provides the AEVT API:
+
+| Function              | Signature                                          | Purpose                                  |
+|-----------------------+----------------------------------------------------+------------------------------------------|
+| =make-aevt-index=       | (make-aevt-index)                                  | Create an empty AEVT index.              |
+| =aevt-insert=           | (aevt-insert index datom)                          | Insert a datom into the index.           |
+| =aevt-remove=           | (aevt-remove index datom)                          | Remove a datom from the index.           |
+| =aevt-search=           | (aevt-search index a &optional e v)                | Search for datoms matching a, e, v.      |
+| =aevt-range=            | (aevt-range index a &optional e-start e-end)       | Range scan within an attribute.          |
+| =aevt-lookup-attribute= | (aevt-lookup-attribute index a)                    | Get all datoms for a given attribute.    |
+| =aevt-empty-p=          | (aevt-empty-p index)                               | Test whether the index is empty.         |
+
+#+begin_src lisp
+;; Get all datoms with attribute :person/name
+(kairos/index/aevt:aevt-search index :person/name)
+
+;; Get all datoms for :person/name using the lookup function
+(kairos/index/aevt:aevt-lookup-attribute index :person/name)
+
+;; Range scan: :person/name datoms for entities 5 through 50
+(kairos/index/aevt:aevt-range index :person/name 5 50)
+#+end_src
+
+** AVET (Attribute, Value, Entity, Transaction)
+
+Sorted by attribute first, then value, then entity. Use this for lookups by value, including uniqueness checks and =:db.unique/identity= and =:db.unique/value= constraints.
+
+The =kairos/index/avet= package provides the AVET API:
+
+| Function            | Signature                                          | Purpose                                  |
+|---------------------+----------------------------------------------------+------------------------------------------|
+| =make-avet-index=     | (make-avet-index)                                  | Create an empty AVET index.              |
+| =avet-insert=         | (avet-insert index datom)                          | Insert a datom into the index.           |
+| =avet-remove=         | (avet-remove index datom)                          | Remove a datom from the index.           |
+| =avet-search=         | (avet-search index a v &optional e)                | Search for datoms matching a, v, e.      |
+| =avet-range=          | (avet-range index a v-start v-end)                 | Range scan of values for an attribute.   |
+| =avet-lookup-value=  | (avet-lookup-value index a v)                     | Get all datoms with a given attribute and value. |
+| =avet-empty-p=        | (avet-empty-p index)                               | Test whether the index is empty.         |
+
+#+begin_src lisp
+;; Find entity IDs where :person/email is "alice@example.com"
+(kairos/index/avet:avet-search index :person/email "alice@example.com")
+
+;; Find all datoms with :person/email = "alice@example.com"
+(kairos/index/avet:avet-lookup-value index :person/email "alice@example.com")
+
+;; Range scan: :person/age values from 25 to 65
+(kairos/index/avet:avet-range index :person/age 25 65)
+#+end_src
+
+The AVET index is only maintained for attributes that are declared with =:db.unique/identity=, =:db.unique/value=, or =:db/index= in the schema. Querying AVET for a non-indexed attribute returns no results.
+
+** VAET (Value, Attribute, Entity, Transaction)
+
+Sorted by value first, then attribute, then entity. This is the reverse index, used for =:db.type/ref= attributes. Use this to find all entities that reference a given entity.
+
+The =kairos/index/vaet= package provides the VAET API:
+
+| Function          | Signature                                          | Purpose                                  |
+|-------------------+----------------------------------------------------+------------------------------------------|
+| =make-vaet-index=   | (make-vaet-index)                                  | Create an empty VAET index.              |
+| =vaet-insert=       | (vaet-insert index datom)                          | Insert a datom into the index.           |
+| =vaet-remove=       | (vaet-remove index datom)                          | Remove a datom from the index.           |
+| =vaet-search=       | (vaet-search index v &optional a e)                | Search for datoms matching v, a, e.      |
+| =vaet-range=        | (vaet-range index v-start v-end &optional a)       | Range scan of referencing datoms.        |
+| =vaet-lookup-ref=  | (vaet-lookup-ref index v)                         | Get all datoms referencing entity v.     |
+| =vaet-empty-p=      | (vaet-empty-p index)                               | Test whether the index is empty.         |
+
+#+begin_src lisp
+;; Find all entities that reference entity 2 (e.g., who works at company 2)
+(kairos/index/vaet:vaet-search index 2)
+
+;; Find all datoms referencing entity 2 using the lookup function
+(kairos/index/vaet:vaet-lookup-ref index 2)
+
+;; Find all :person/employer datoms referencing entity 2
+(kairos/index/vaet:vaet-search index 2 :person/employer)
+
+;; Range scan: all references to entities 1 through 10
+(kairos/index/vaet:vaet-range index 1 10)
+#+end_src
+
+The VAET index is only maintained for attributes declared with =:db.type/ref= in the schema.
+
+* Index Construction
+
+Each index is a sorted collection of datoms. You can construct and manipulate indexes directly for testing or custom data structures:
+
+#+begin_src lisp
+(defparameter *eavt* (kairos/index/eavt:make-eavt-index))
+
+;; Insert datoms
+(setf *eavt* (kairos/index/eavt:eavt-insert *eavt*
+              (kairos:make-datom 1 :person/name "Alice")))
+(setf *eavt* (kairos/index/eavt:eavt-insert *eavt*
+              (kairos:make-datom 1 :person/age 30)))
+
+;; Query
+(kairos/index/eavt:eavt-lookup-entity *eavt* 1)
+;; => (#<datom 1 :person/name "Alice"> #<datom 1 :person/age 30>)
+
+;; Remove a datom
+(setf *eavt* (kairos/index/eavt:eavt-remove *eavt*
+              (kairos:make-datom 1 :person/age 30)))
+
+(kairos/index/eavt:eavt-empty-p *eavt*)
+;; => nil
+#+end_src
+
+Each insert and remove returns a new index value. The indexes are functional data structures, so the previous version remains valid. This is what enables snapshot isolation for readers.
+
+* B-tree Storage
+
+Each index is backed by a B-tree. The =kairos/storage/btree= package provides the B-tree implementation:
+
+| Function        | Signature                              | Purpose                                  |
+|-----------------+----------------------------------------+------------------------------------------|
+| =make-btree=      | (make-btree &key order store)          | Create an empty B-tree.                  |
+| =btree-insert=    | (btree-insert btree key value)         | Insert a key-value pair.                 |
+| =btree-lookup=    | (btree-lookup btree key)               | Look up a value by key.                  |
+| =btree-delete=    | (btree-delete btree key)               | Delete a key-value pair.                 |
+| =btree-range=     | (btree-range btree start end)          | Range scan between two keys.             |
+| =btree-root=      | (btree-root btree)                     | Get the root node.                       |
+| =btree-empty-p=   | (btree-empty-p btree)                  | Test whether the B-tree is empty.        |
+| =btree-key-order= | (btree-key-order btree)                | Get the key comparison function.         |
+
+The B-tree provides:
+
+- O(log n) lookups, inserts, and deletes.
+- Page-based storage with configurable page size.
+- Copy-on-write updates for snapshot isolation.
+
+#+begin_src lisp
+(defparameter *tree* (kairos/storage/btree:make-btree :order 128))
+
+(setf *tree* (kairos/storage/btree:btree-insert *tree* 1 "Alice"))
+(setf *tree* (kairos/storage/btree:btree-insert *tree* 2 "Bob"))
+
+(kairos/storage/btree:btree-lookup *tree* 1)
+;; => "Alice"
+
+(kairos/storage/btree:btree-range *tree* 1 2)
+;; => (("Alice") ("Bob"))
+
+(kairos/storage/btree:btree-empty-p *tree*)
+;; => nil
+#+end_src
+
+* Persistent B-trees
+
+For snapshot isolation, Kairos uses persistent B-trees that share structure across versions. The =kairos/storage/btree= package provides the persistent B-tree API:
+
+| Function        | Signature                              | Purpose                                  |
+|-----------------+----------------------------------------+------------------------------------------|
+| =make-pbtree=     | (make-pbtree &key order store)         | Create an empty persistent B-tree.       |
+| =pbtree-insert=   | (pbtree-insert pbtree key value)       | Insert, returning a new pbtree version.  |
+| =pbtree-lookup=   | (pbtree-lookup pbtree key)             | Look up a value by key.                  |
+| =pbtree-range=    | (pbtree-range pbtree start end)        | Range scan between two keys.             |
+| =pbtree-snapshot= | (pbtree-snapshot pbtree)               | Take a snapshot of the current version.  |
+
+#+begin_src lisp
+(defparameter *pb* (kairos/storage/btree:make-pbtree :order 128))
+
+(setf *pb* (kairos/storage/btree:pbtree-insert *pb* 1 "Alice"))
+
+;; Take a snapshot before modifying
+(defparameter *snap* (kairos/storage/btree:pbtree-snapshot *pb*))
+
+(setf *pb* (kairos/storage/btree:pbtree-insert *pb* 2 "Bob"))
+
+;; The snapshot still sees only key 1
+(kairos/storage/btree:pbtree-lookup *snap* 1)  ;; => "Alice"
+(kairos/storage/btree:pbtree-lookup *snap* 2)  ;; => nil
+
+;; The current version sees both
+(kairos/storage/btree:pbtree-lookup *pb* 2)    ;; => "Bob"
+#+end_src
+
+B-tree nodes expose their internal structure for debugging and inspection:
+
+| Function        | Signature                              | Purpose                                  |
+|-----------------+----------------------------------------+------------------------------------------|
+| =node-keys=       | (node-keys node)                       | Get the keys in a node.                  |
+| =node-children=   | (node-children node)                   | Get the child nodes.                     |
+| =node-leaf-p=     | (node-leaf-p node)                     | Test whether a node is a leaf.           |
+
+* Index Maintenance
+
+Indexes are updated automatically during transactions. You do not need to manually rebuild indexes. The transactor inserts each datom into all relevant indexes atomically within a transaction:
+
+- Every datom goes into EAVT and AEVT.
+- Datoms for indexed attributes (declared with =:db/index=, =:db.unique/identity=, or =:db.unique/value=) also go into AVET.
+- Datoms for reference attributes (declared with =:db.type/ref=) also go into VAET.
+
+Retractions remove the corresponding datom from each index.
+
+* Cache
+
+Kairos uses an LRU cache for index pages and other frequently accessed data. The =kairos/cache= package provides the cache API:
+
+| Function          | Signature                                  | Purpose                                  |
+|-------------------+--------------------------------------------+------------------------------------------|
+| =make-cache=        | (make-cache &key capacity)                 | Create a new LRU cache.                  |
+| =cache-get=         | (cache-get cache key)                      | Get a value by key.                      |
+| =cache-put=         | (cache-put cache key value)                | Put a value into the cache.              |
+| =cache-evict=       | (cache-evict cache key)                    | Evict a single entry.                    |
+| =cache-clear=       | (cache-clear cache)                        | Remove all entries.                      |
+| =cache-stats=       | (cache-stats cache)                        | Get hit/miss statistics.                 |
+| =cache-hit-p=       | (cache-hit-p cache)                        | Test whether the last get was a hit.     |
+| =cache-capacity=    | (cache-capacity cache)                     | Get the maximum number of entries.       |
+| =cache-size=        | (cache-size cache)                         | Get the current number of entries.       |
+| =reset-cache-stats= | (reset-cache-stats cache)                  | Reset hit/miss counters to zero.         |
+
+#+begin_src lisp
+(defparameter *cache* (kairos/cache:make-cache :capacity 1024))
+
+(kairos/cache:cache-put *cache* :key-1 "value-1")
+(kairos/cache:cache-get *cache* :key-1)
+;; => "value-1"
+
+(kairos/cache:cache-hit-p *cache*)
+;; => t
+
+(kairos/cache:cache-stats *cache*)
+;; => (:hits 1 :misses 0 :hit-rate 1.0)
+
+(kairos/cache:cache-size *cache*)
+;; => 1
+
+(kairos/cache:cache-capacity *cache*)
+;; => 1024
+
+;; Evict a single entry
+(kairos/cache:cache-evict *cache* :key-1)
+
+;; Clear all entries
+(kairos/cache:cache-clear *cache*)
+
+;; Reset statistics
+(kairos/cache:reset-cache-stats *cache*)
+#+end_src
+
+The cache is thread-safe and shared across all readers. Cache misses trigger a read from the block store. When the cache reaches capacity, the least recently used entry is evicted.
+
+* Edge Cases
+
+** Empty Indexes
+
+All four index types support the =*-empty-p= predicate. A freshly created index is always empty:
+
+#+begin_src lisp
+(let ((eavt (kairos/index/eavt:make-eavt-index)))
+  (kairos/index/eavt:eavt-empty-p eavt))
+;; => t
+#+end_src
+
+** Searching with Partial Keys
+
+The search functions accept partial keys. Supplying fewer arguments returns a broader set of matching datoms:
+
+#+begin_src lisp
+;; EAVT: all datoms for entity 1 (any attribute, any value)
+(kairos/index/eavt:eavt-search index 1)
+
+;; EAVT: datoms for entity 1, attribute :person/name (any value)
+(kairos/index/eavt:eavt-search index 1 :person/name)
+
+;; EAVT: specific datom for entity 1, attribute :person/name, value "Alice"
+(kairos/index/eavt:eavt-search index 1 :person/name "Alice")
+#+end_src
+
+** Non-indexed Attributes in AVET
+
+The AVET index only contains datoms for attributes declared as indexed in the schema. Searching AVET for a non-indexed attribute returns an empty result, not an error:
+
+#+begin_src lisp
+;; If :person/name is not declared :db/index in the schema:
+(kairos/index/avet:avet-search index :person/name "Alice")
+;; => nil
+#+end_src
+
+** Non-reference Attributes in VAET
+
+Similarly, the VAET index only contains datoms for =:db.type/ref= attributes. Searching VAET for a non-reference attribute returns an empty result.

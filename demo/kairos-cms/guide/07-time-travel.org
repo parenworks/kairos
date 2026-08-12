@@ -1,0 +1,285 @@
+#+title: Time Travel
+
+* Immutable Datoms
+
+Every datom in Kairos is stamped with the transaction ID in which it was asserted or retracted. Because datoms are never deleted (retractions are new datoms with a false added flag), you can reconstruct the database state at any point in time.
+
+A datom has four components, accessible via these functions:
+
+| Function        | Signature                  | Purpose                                  |
+|-----------------+----------------------------+------------------------------------------|
+| =kairos:datom=    | (datom e a v tx)           | Construct a datom.                       |
+| =kairos:make-datom= | (make-datom e a v &optional tx) | Construct a datom with auto-assigned tx. |
+| =kairos:datom-e=  | (datom-e datom)            | Get the entity ID.                       |
+| =kairos:datom-a=  | (datom-a datom)            | Get the attribute.                       |
+| =kairos:datom-v=  | (datom-v datom)            | Get the value.                           |
+| =kairos:datom-tx= | (datom-tx datom)           | Get the transaction ID.                  |
+
+#+begin_src lisp
+(defparameter *d* (kairos:make-datom 1 :person/name "Alice"))
+
+(kairos:datom-e *d*)   ;; => 1
+(kairos:datom-a *d*)   ;; => :person/name
+(kairos:datom-v *d*)   ;; => "Alice"
+(kairos:datom-tx *d*)  ;; => <tx-id assigned by transact>
+#+end_src
+
+* Database Values
+
+A database value is an immutable snapshot of all datoms up to a specific transaction. The =kairos:db= function returns the current database value:
+
+#+begin_src lisp
+(kairos:db)
+;; => #<db @tx 42>
+#+end_src
+
+Database values are cheap to create and share. They do not copy the underlying data; they reference the same indexes with a transaction filter.
+
+* As-Of Queries
+
+Use =kairos:db-as-of= to get a database value as it existed at a specific transaction. It takes a transaction ID and returns a database value containing only datoms up to and including that transaction:
+
+#+begin_src lisp
+;; Get the database as of transaction 5
+(defparameter *old-db* (kairos:db-as-of 5))
+
+;; Query the historical snapshot using execute-query directly
+;; (the q macro always uses the current db; for historical queries
+;;  you must call execute-query with a :db keyword argument)
+(kairos/query/executor:execute-query
+ '(:select (?name)
+   :where ((?p :person/name ?name)))
+ :db *old-db*
+ :schema (kairos/peer:peer-schema kairos/api:*peer*))
+#+end_src
+
+The returned database value is immutable. Querying it never sees datoms from transactions after the specified tx-id.
+
+* Since Queries
+
+Use =kairos:db-since= to get a database value containing only datoms added since a given transaction. It takes a transaction ID and returns a database value with only datoms from transactions strictly after that tx-id:
+
+#+begin_src lisp
+;; Get only datoms added since transaction 10
+(defparameter *changes* (kairos:db-since 10))
+
+;; Query the changes using execute-query directly
+(kairos/query/executor:execute-query
+ '(:select (?e ?a ?v)
+   :where ((?e ?a ?v)))
+ :db *changes*
+ :schema (kairos/peer:peer-schema kairos/api:*peer*))
+#+end_src
+
+This is useful for incremental sync: query the changes since your last known transaction to see everything that has been added or retracted.
+
+* Transaction History
+
+Use =kairos:db-history= to get a database value that includes the full history of all datoms, including retractions. This is different from the current database value, which only shows the latest state of each attribute:
+
+#+begin_src lisp
+(defparameter *history* (kairos:db-history))
+
+;; Query across all time, including retractions
+(kairos/query/executor:execute-query
+ '(:select (?e ?a ?v ?tx)
+   :where ((?e ?a ?v ?tx)))
+ :db *history*
+ :schema (kairos/peer:peer-schema kairos/api:*peer*))
+#+end_src
+
+The history database value lets you see every assertion and retraction that ever occurred, sorted by transaction ID.
+
+* Basis
+
+Use =kairos:db-basis= to get the current basis transaction ID of a database value. This is the most recent transaction included in that database value:
+
+#+begin_src lisp
+(kairos:db-basis)
+;; => 42
+
+;; db-as-of and db-since return a basis view, not a basis token.
+;; To get the tx-id of a view, use basis-view-tx-id:
+(kairos/transactor:basis-view-tx-id (kairos:db-as-of 5))
+;; => 5
+#+end_src
+
+This is useful for tracking which transaction your snapshot corresponds to, so you can later query changes since that point.
+
+* Transactor Basis Views
+
+The =kairos/transactor= package provides lower-level access to basis views, which are filtered views of the transaction log. These functions operate on the transactor's internal state:
+
+| Function                | Signature                                  | Purpose                                  |
+|-------------------------+--------------------------------------------+------------------------------------------|
+| =db-latest-tx=            | (db-latest-tx transactor)                  | Get the latest committed transaction ID. |
+| =basis-view=              | (basis-view transactor &key tx-id min max history) | Create a basis view with filters. |
+| =basis-view-tx-id=        | (basis-view-tx-id view)                    | Get the tx-id of a basis view.           |
+| =basis-view-tx-min=       | (basis-view-tx-min view)                   | Get the minimum tx of a basis view.      |
+| =basis-view-tx-max=       | (basis-view-tx-max view)                   | Get the maximum tx of a basis view.      |
+| =basis-view-history-p=    | (basis-view-history-p view)                | Test whether the view includes history.  |
+| =view-scan-datoms=        | (view-scan-datoms view index-type &rest args) | Scan datoms within a basis view.      |
+| =view-range-eavt=         | (view-range-eavt view e-start e-end &optional a) | Range scan EAVT within a view.    |
+| =view-filter-datoms=      | (view-filter-datoms view datoms)           | Filter datoms to those within a view.    |
+| =datom-in-view-p=         | (datom-in-view-p view datom)               | Test whether a datom falls within a view.|
+
+#+begin_src lisp
+;; Get the latest transaction ID
+(kairos/transactor:db-latest-tx *transactor*)
+;; => 42
+
+;; Create a basis view for a specific transaction
+(defparameter *view*
+  (kairos/transactor:basis-view *transactor* :tx-id 5))
+
+(kairos/transactor:basis-view-tx-id *view*)
+;; => 5
+
+;; Create a basis view for a range of transactions
+(defparameter *range-view*
+  (kairos/transactor:basis-view *transactor* :min 3 :max 10))
+
+(kairos/transactor:basis-view-tx-min *range-view*)
+;; => 3
+(kairos/transactor:basis-view-tx-max *range-view*)
+;; => 10
+
+;; Create a history view (includes all assertions and retractions)
+(defparameter *hist-view*
+  (kairos/transactor:basis-view *transactor* :history t))
+
+(kairos/transactor:basis-view-history-p *hist-view*)
+;; => t
+#+end_src
+
+** Scanning Datoms Within a View
+
+Basis views can be used to scan datoms directly, without going through the query engine:
+
+#+begin_src lisp
+;; Scan all EAVT datoms within a view
+(kairos/transactor:view-scan-datoms *view* :eavt)
+
+;; Range scan EAVT within a view
+(kairos/transactor:view-range-eavt *view* 1 10)
+
+;; Check whether a specific datom falls within a view
+(kairos/transactor:datom-in-view-p *view* some-datom)
+;; => t or nil
+
+;; Filter a list of datoms to those within a view
+(kairos/transactor:view-filter-datoms *view* datom-list)
+#+end_src
+
+* Practical Example
+
+#+begin_src lisp
+;; Transaction 3: Create Alice with age 30
+(kairos:transact
+ (list (kairos:make-datom 1 :person/name "Alice")
+       (kairos:make-datom 1 :person/age 30)))
+
+;; Transaction 4: Update Alice's age to 31
+(kairos:transact
+ (list (kairos:make-datom 1 :person/age 31)))
+
+;; Query as of transaction 3: Alice is 30
+;; (q always uses the current db; for historical queries use execute-query)
+(let ((db3 (kairos:db-as-of 3)))
+  (kairos/query/executor:execute-query
+   '(:select (?age)
+     :where ((1 :person/age ?age)))
+   :db db3
+   :schema (kairos/peer:peer-schema kairos/api:*peer*)))
+;; => ((30))
+
+;; Query current: Alice is 31
+(kairos:q :select (?age)
+          :where ((1 :person/age ?age)))
+;; => ((31))
+
+;; Query history: see all ages Alice ever had
+(let ((hist (kairos:db-history)))
+  (kairos/query/executor:execute-query
+   '(:select (?age ?tx)
+     :where ((1 :person/age ?age ?tx)))
+   :db hist
+   :schema (kairos/peer:peer-schema kairos/api:*peer*)))
+;; => ((30 3) (31 4))
+
+;; Query changes since transaction 3
+(let ((changes (kairos:db-since 3)))
+  (kairos/query/executor:execute-query
+   '(:select (?e ?a ?v)
+     :where ((?e ?a ?v)))
+   :db changes
+   :schema (kairos/peer:peer-schema kairos/api:*peer*)))
+;; => ((1 :person/age 31))
+#+end_src
+
+* Using with-db and touch
+
+The =kairos:with-db= macro connects to a database, runs a body, and disconnects. Inside the body, =kairos:db= returns the current database value. The =kairos:touch= function ensures an entity is fully loaded from storage:
+
+#+begin_src lisp
+;; with-db connects, binds *peer*/*transactor*, runs body, disconnects
+(kairos:with-db ("/data/mydb")
+  ;; Query the current database
+  (kairos:q :select (?name)
+            :where ((?p :person/name ?name)))
+
+  ;; Get a historical view and query it directly
+  (let ((old (kairos:db-as-of 5)))
+    (kairos/query/executor:execute-query
+     '(:select (?name)
+       :where ((?p :person/name ?name)))
+     :db old
+     :schema (kairos/peer:peer-schema kairos/api:*peer*))))
+
+;; Touch an entity to eagerly load all its attributes
+(let ((entity (kairos:entity 1)))
+  (kairos:touch entity))
+#+end_src
+
+* Edge Cases
+
+** As-Of Before First Transaction
+
+Querying =db-as-of= with a tx-id of 0 or a negative number returns an empty database value. All queries against it return no results:
+
+#+begin_src lisp
+(let ((empty (kairos:db-as-of 0)))
+  (kairos/query/executor:execute-query
+   '(:select (?name)
+     :where ((?p :person/name ?name)))
+   :db empty
+   :schema (kairos/peer:peer-schema kairos/api:*peer*)))
+;; => nil
+#+end_src
+
+** Since After Latest Transaction
+
+Querying =db-since= with a tx-id greater than or equal to the latest transaction returns an empty database value, because there are no datoms after that point:
+
+#+begin_src lisp
+(let ((latest (kairos:db-basis)))
+  (kairos:db-since latest))
+;; => #<db @tx <latest> (empty)>
+#+end_src
+
+** As-Of with Future Transaction IDs
+
+If you pass a tx-id greater than the latest transaction, =db-as-of= returns the current database value. It does not error, because the result is well-defined: all datoms up to the latest transaction.
+
+** History vs Current
+
+The current database value shows only the latest value of each attribute. The history database value shows every assertion and retraction. If an attribute was updated three times, the current value shows one datom (the latest), while history shows all three assertions plus any retractions.
+
+* Audit Trail
+
+Time travel provides a natural audit trail. You can answer questions like:
+- What did this entity look like at a specific transaction?
+- What changed between two transactions?
+- What was the full sequence of changes to this record?
+
+No additional audit logging is needed; the transaction log is the audit trail. Every change is preserved and queryable through =db-as-of=, =db-since=, and =db-history=.

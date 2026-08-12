@@ -1,0 +1,373 @@
+#+title: Datalog Queries
+
+* What Is Datalog?
+
+Datalog is a declarative logic programming language that originated in database theory. It is a subset of Prolog with important restrictions that make it guaranteed to terminate: no functors, no negation in recursion, and all variables are range-restricted (must appear in a positive body clause).
+
+Datalog is the natural query language for EAV stores like Kairos. Where SQL operates on tables, Datalog operates on facts (datoms) and rules. A Datalog query asks: "find all variable bindings that satisfy these constraints."
+
+The core concepts are:
+
+- **Facts**: Stored as datoms. Each datom is an (entity, attribute, value) tuple. In Kairos, facts are the data you transact.
+- **Patterns**: A pattern like =(?p :person/name ?name)= matches all datoms where the attribute is =:person/name=, binding =?p= to the entity and =?name= to the value.
+- **Rules**: Named reusable clauses that derive new facts from existing ones. Defined with =kairos:defrule=.
+- **Queries**: A query specifies which variables to return (=:select=) and which patterns must be satisfied (=:where=). The query engine finds all bindings that satisfy all patterns.
+
+For a thorough introduction to Datalog, see:
+- [[https://docs.racket-lang.org/datalog/Tutorial.html][Racket Datalog Tutorial]] - a gentle interactive introduction
+- [[https://www.philipzucker.com/datalog-book/basics.html][Datalog Comin' Right At Ya!]] - a practical modern guide
+- [[https://inst.eecs.berkeley.edu/~cs294-260/sp24/2024-02-05-datalog][Berkeley CS294-260 Datalog lecture]] - a theoretical perspective
+
+Kairos's Datalog dialect uses Lisp S-expressions instead of the traditional Prolog-like syntax. Patterns are written as =(entity attribute value)= triples, and variables are Lisp symbols prefixed with =?=.
+
+* The Query Functions
+
+Kairos implements a Datalog query engine. The public API exposes three query functions:
+
+| Function       | Signature                        | Returns                          |
+|----------------+----------------------------------+----------------------------------|
+| =kairos:q=       | (q &rest args)                   | List of result tuples            |
+| =kairos:q-first=  | (q-first &rest args)             | First result tuple or nil        |
+| =kairos:q-all=    | (q-all &rest args)               | All result tuples (same as =q=)    |
+
+The =kairos:q= macro is the primary interface. It takes keyword arguments =:select=, =:where=, =:in=, =:with=, =:limit=, =:offset=, and =:order-by=. It parses, compiles, and executes a Datalog query in one step:
+
+#+begin_src lisp
+(kairos:q :select (?name ?email)
+            :where ((?p :person/name ?name)
+                    (?p :person/email ?email)))
+#+end_src
+
+This returns a list of result tuples:
+
+: (("Alice" "alice@example.com") ("Bob" "bob@example.com"))
+
+Use =kairos:q-first= when you only need a single result. It returns the first tuple or =nil= if there are no matches:
+
+#+begin_src lisp
+(kairos:q-first :select ?name
+                  :where ((?p :person/email "alice@example.com")
+                          (?p :person/name ?name)))
+;; => ("Alice")
+#+end_src
+
+Use =kairos:q-all= to explicitly request all results. It behaves identically to =kairos:q= but makes the intent clear when you expect multiple rows:
+
+#+begin_src lisp
+(kairos:q-all :select ?name
+                :where ((?p :person/name ?name)))
+#+end_src
+
+* Query Structure
+
+A query is a property list with these keys:
+
+| Key          | Accessor                  | Purpose                                         |
+|--------------+---------------------------+-------------------------------------------------|
+| =:select=        | =query-find=                | Variables to return in result tuples            |
+| =:where=       | =query-where=               | Datalog clauses (patterns to match)             |
+| =:in=          | =query-in=                  | External bindings (variables passed in)         |
+| =:with=        | =query-with=                | Variables to bind but not return                |
+| =:order-by=    | =query-order-by=            | Ordering specification                          |
+| =:limit=       | =query-limit=               | Maximum number of results                       |
+| =:offset=      | =query-offset=              | Number of results to skip                       |
+
+The accessors in =kairos/query/parser= can be used to inspect a parsed query AST:
+
+#+begin_src lisp
+(let ((q (kairos/query/parser:parse-query
+          '(:select (?name ?email)
+            :where ((?p :person/name ?name)
+                    (?p :person/email ?email))))))
+  (kairos/query/parser:query-find q)   ;; => (?name ?email)
+  (kairos/query/parser:query-where q)  ;; => ((?p :person/name ?name) ...)
+  (kairos/query/parser:query-in q)     ;; => nil
+  (kairos/query/parser:query-limit q)) ;; => nil
+#+end_src
+
+* Pattern Clauses
+
+Each =:where= clause is a pattern: a list of (entity attribute value). The parser recognizes three clause types:
+
+- =pattern= :: A triple of (entity attribute value) where any element may be a variable or constant.
+- =predicate= :: A predicate expression such as =(?age >= 18)= that filters bindings.
+- =rule= :: A rule invocation such as =(adult ?p)= that expands to additional patterns.
+
+#+begin_src lisp
+;; Pattern with all variables: joins on ?p
+(?p :person/name ?name)
+
+;; Pattern with a constant value: filters ?p to those named "Alice"
+(?p :person/name "Alice")
+
+;; Pattern with a constant entity: looks up a specific entity's attribute
+(1 :person/age ?age)
+
+;; Predicate clause: filters by comparing ?age to ?min-age
+(?age >= ?min-age)
+#+end_src
+
+The parser provides predicates to distinguish clause types:
+
+#+begin_src lisp
+(kairos/query/parser:variable-p '?x)  ;; => t
+(kairos/query/parser:constant-p 42)   ;; => t
+(kairos/query/parser:constant-p "Alice") ;; => t
+(kairos/query/parser:constant-p '?x) ;; => nil
+#+end_src
+
+To collect all variables referenced in a clause or set of clauses:
+
+#+begin_src lisp
+(kairos/query/parser:collect-variables
+ '((?p :person/name ?name)
+   (?p :person/age ?age)))
+;; => (?p ?name ?age)
+#+end_src
+
+Individual clauses can be parsed with =parse-clause=, and rules with =parse-rule=:
+
+#+begin_src lisp
+(kairos/query/parser:parse-clause '(?p :person/name ?name))
+;; => #<pattern ...>
+
+(kairos/query/parser:parse-rule '(adult (?p) ...))
+;; => #<rule ...>
+#+end_src
+
+* Joins
+
+Multiple clauses sharing variables create joins. The compiler detects shared variables across clauses and generates join operators:
+
+#+begin_src lisp
+;; Find names of people and their employer's company name
+(kairos:q :select (?person-name ?company-name)
+            :where ((?p :person/name ?person-name)
+                    (?p :person/employer ?c)
+                    (?c :company/name ?company-name)))
+#+end_src
+
+The compiler uses two join strategies:
+
+| Operator        | Description                                                        |
+|-----------------+--------------------------------------------------------------------|
+| =op-join=         | Inner join: only produces bindings where all clauses match.        |
+| =op-join-left=    | Left outer join: preserves bindings from the left side even if the right side has no match. |
+
+The compiler selects =op-join= by default. A left join is used when a clause is marked optional in the query.
+
+* Filtering with :in
+
+Pass external values into queries with =:in=. The =:in= variables are bound from the arguments passed after the database in the call to =kairos:q=:
+
+#+begin_src lisp
+(kairos:q :select ?name
+            :in (?min-age)
+            :where ((?p :person/name ?name)
+                    (?p :person/age ?age)
+                    (?age >= ?min-age)))
+#+end_src
+
+The =:in= clause declares which variables will be bound externally. The values are supplied positionally. You can pass multiple inputs:
+
+#+begin_src lisp
+(kairos:q :select ?name
+            :in (?min-age ?max-age)
+            :where ((?p :person/name ?name)
+                    (?p :person/age ?age)
+                    (?age >= ?min-age)
+                    (?age <= ?max-age)))
+          65)
+#+end_src
+
+* Ordering, Limits, and Offsets
+
+#+begin_src lisp
+(kairos:q :select (?name ?age)
+            :where ((?p :person/name ?name)
+                    (?p :person/age ?age))
+            :order-by ((?age :desc))
+            :limit 10
+            :offset 20)
+#+end_src
+
+The =:order-by= key accepts a list of (variable direction) pairs. Direction is =:asc= (default) or =:desc=. The =:limit= key caps the number of result tuples. The =:offset= key skips that many tuples before returning results, which is useful for pagination.
+
+The compiler generates =op-sort= for ordering and applies limit and offset after sorting.
+
+* Aggregates
+
+Kairos supports aggregate operations in the =:select= clause:
+
+#+begin_src lisp
+;; Count all persons
+(kairos:q :select (count ?p)
+            :where ((?p :person/name ?name)))
+
+;; Average age by employer
+(kairos:q :select (?company (avg ?age))
+            :where ((?p :person/employer ?c)
+                    (?c :company/name ?company)
+                    (?p :person/age ?age)))
+#+end_src
+
+Available aggregates: =count=, =sum=, =min=, =max=, =avg=.
+
+The compiler generates =op-aggregate= for aggregate expressions and =op-distinct= to eliminate duplicate result tuples when no aggregate is present but distinct results are needed.
+
+* Negation
+
+Negation finds entities that do not match a pattern. The compiler generates =op-negation= for negated clauses:
+
+#+begin_src lisp
+;; Find people who do not have an email attribute
+(kairos:q :select ?name
+            :where ((?p :person/name ?name)
+                    (not (?p :person/email _))))
+#+end_src
+
+* Projection
+
+The compiler generates =op-project= to select only the variables in the =:select= clause from the full set of bound variables. This happens after all joins and filters are applied.
+
+* Rules
+
+Datalog rules allow reusable query logic. Define a rule with =kairos:defrule= and use it in queries:
+
+#+begin_src lisp
+;; Define: a person is an adult if their age >= 18
+(kairos:defrule adult (?p)
+  ((?p :person/age ?age)
+   (?age >= 18)))
+
+;; Use the rule in a query
+(kairos:q :select ?name
+            :where ((?p :person/name ?name)
+                    (adult ?p)))
+#+end_src
+
+Rules are stored in a rule database. The =kairos/query/rules= package provides the rule database API:
+
+| Function          | Signature                                  | Purpose                                  |
+|-------------------+--------------------------------------------+------------------------------------------|
+| =make-rule-db=      | (make-rule-db)                             | Create an empty rule database.           |
+| =rule-db-add=       | (rule-db-add rule-db name rule)            | Add a rule under a name.                 |
+| =rule-db-get=       | (rule-db-get rule-db name)                 | Retrieve a rule by name.                 |
+| =rule-db=           | (rule-db)                                  | The current global rule database.        |
+
+#+begin_src lisp
+;; Create a rule database programmatically
+(defparameter *rules* (kairos/query/rules:make-rule-db))
+(kairos/query/rules:rule-db-add *rules* 'adult *adult-rule*)
+(kairos/query/rules:rule-db-get *rules* 'adult)
+;; => #<rule adult>
+#+end_src
+
+When the parser encounters a clause that is not a pattern or predicate, it checks whether it is a rule invocation by looking up the head symbol in the rule database.
+
+* The Query Pipeline
+
+The query engine processes a query in three stages: parse, compile, execute. Each stage has a corresponding function:
+
+#+begin_src lisp
+;; Stage 1: Parse the query form into a query AST
+(defparameter *ast*
+  (kairos/query/parser:parse-query
+   '(:select (?name ?email)
+     :where ((?p :person/name ?name)
+             (?p :person/email ?email)))))
+
+;; Stage 2: Compile the AST into an execution plan
+(defparameter *plan*
+  (kairos/query/compiler:compile-query *ast*))
+
+;; Stage 3: Execute the plan against the database
+(kairos/query/executor:execute-plan *plan* :db (kairos:db))
+#+end_src
+
+The =kairos:q= function chains all three stages together. Splitting them is useful when you want to inspect the plan or reuse a compiled query multiple times.
+
+* Compiler Operators
+
+The compiler produces a plan composed of operators. Each operator transforms a set of bindings. The available operators:
+
+| Operator              | Purpose                                                        |
+|-----------------------+----------------------------------------------------------------|
+| =op-scan=               | Scan an index for datoms matching a pattern.                   |
+| =op-join=               | Inner join of two relation sources on shared variables.        |
+| =op-join-left=          | Left outer join, preserving unbound right-side variables.      |
+| =op-project=            | Select only the =:select= variables from the binding set.        |
+| =op-filter-predicate=   | Filter bindings using a predicate expression.                  |
+| =op-aggregate=          | Group bindings and apply an aggregate function.                |
+| =op-distinct=           | Remove duplicate result tuples.                                |
+| =op-sort=               | Sort result tuples by specified variables and directions.      |
+| =op-negation=           | Remove bindings that match a negated sub-clause.               |
+
+The compiler also exposes =plan-variables=, which returns the set of variables that a plan will produce:
+
+#+begin_src lisp
+(kairos/query/compiler:plan-variables *plan*)
+;; => (?name ?email)
+#+end_src
+
+* Edge Cases
+
+** Empty Result Sets
+
+If no datoms match the =:where= clauses, the query returns an empty list:
+
+#+begin_src lisp
+(kairos:q :select ?name
+            :where ((?p :person/name "Nobody")))
+;; => nil
+#+end_src
+
+Use =kairos:q-first= to get =nil= directly when there are no matches, which avoids an extra empty-list check.
+
+** Unbound Variables in :select
+
+If a variable in =:select= does not appear in any =:where= clause, the parser signals a =kairos:query-error=:
+
+#+begin_src lisp
+(kairos:q :select ?name
+            :where ((?p :person/age ?age)))
+;; => signals kairos:query-error: "variable ?name is not bound by any clause"
+#+end_src
+
+** Duplicate Results
+
+Without =op-distinct=, a query may return duplicate tuples if multiple datoms produce the same bindings. The compiler inserts =op-distinct= automatically when the =:select= clause does not contain aggregates and no =:with= variables distinguish the rows.
+
+** Querying a Historical Database
+
+The =kairos:q= macro always queries the current database. To query a historical database value (from =kairos:db-as-of= or =kairos:db-since=), call =kairos/query/executor:execute-query= directly with a =:db= keyword:
+
+#+begin_src lisp
+(let ((old-db (kairos:db-as-of 5)))
+  (kairos/query/executor:execute-query
+   '(:select (?name)
+     :where ((?p :person/name ?name)))
+   :db old-db
+   :schema (kairos/peer:peer-schema kairos/api:*peer*)))
+#+end_src
+
+See the [[file:07-time-travel.org][Time Travel]] chapter for details on historical databases.
+
+* Error Handling
+
+Query errors are signaled as =kairos:query-error= conditions. Wrap queries in a handler to catch parse and execution errors:
+
+#+begin_src lisp
+(handler-case
+    (kairos:q :select ?name
+                :where ((?p :person/name ?name)))
+  (kairos:query-error (c)
+    (format t "Query failed: ~A~%" c)))
+#+end_src
+
+Common causes of =kairos:query-error=:
+
+- Unbound variables in =:select= that do not appear in =:where=.
+- Malformed pattern clauses (wrong number of elements).
+- Unknown rule names in =:where= clauses.
+- Invalid aggregate function names.

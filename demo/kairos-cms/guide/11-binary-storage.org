@@ -1,0 +1,254 @@
+#+title: Binary Storage (Blobs)
+
+* Content-Addressed Storage
+
+Kairos can store binary data (images, documents, arbitrary bytes) using a content-addressed block store. Each blob is hashed and stored under its hash, providing automatic deduplication. The blob layer lives in the =kairos/blob= package and builds on top of the lower-level =kairos/storage/block= package.
+
+The hash algorithm is controlled by the constant =+blob-hash-type+=, which defaults to SHA-256.
+
+* Blob References
+
+When you store a blob, you get back a =blob-ref= object. A blob reference carries the hash, the total size in bytes, the MIME type, and the block ID of the manifest block that lists the data blocks.
+
+| Reader                | Returns   | Description                              |
+|-----------------------+-----------+------------------------------------------|
+| =blob-ref-hex=        | string    | Hexadecimal hash string                  |
+| =blob-ref-size=       | integer   | Total blob size in bytes                 |
+| =blob-ref-mime-type=  | string    | MIME type (may be nil)                   |
+| =blob-ref-block-id=   | block-id  | Block ID of the manifest block           |
+
+You can convert between a =blob-ref= and its hex string:
+
+#+begin_src lisp
+;; Get the hex hash from a blob-ref
+(kairos/blob:blob-ref-hex ref)
+;; => "a1b2c3d4..."
+
+;; Reconstruct a blob-ref from a hex string
+(kairos/blob:blob-ref-from-hex "a1b2c3d4...")
+#+end_src
+
+* Storing Blobs
+
+#+begin_src lisp
+;; Store a binary blob, returns a blob-ref
+(defvar *ref* (kairos/blob:store-blob *block-store* #(72 73 33 33)))
+;; => #<BLOB-REF hex="a1b2c3d4..." size=4>
+
+;; Store a blob and transact a reference to it in one step
+(kairos/blob:store-blob-and-transact
+ *block-store*
+ (list (kairos:make-datom 100 :post/cover-image
+                          (kairos/blob:blob-ref-hex *ref*)))
+ :mime-type "image/jpeg")
+#+end_src
+
+=store-blob= splits the data into fixed-size blocks, writes each block to the block store, writes a manifest block listing the data block IDs, and returns a =blob-ref=. =store-blob-and-transact= does the same and then applies a transaction, which is useful when you want the blob and its datom reference to be committed together.
+
+* Retrieving Blobs
+
+#+begin_src lisp
+;; Retrieve a blob by its blob-ref
+(defvar *data* (kairos/blob:retrieve-blob *block-store* *ref*))
+;; => #(72 73 33 33)
+
+;; Retrieve and verify the hash matches (integrity check)
+(kairos/blob:retrieve-blob-verified *block-store* *ref*)
+;; => #(72 73 33 33)
+
+;; Retrieve a blob from a peer (fetches blocks if not present locally)
+(kairos/blob:retrieve-blob-via-peer *peer* *ref*)
+#+end_src
+
+=retrieve-blob= reads the manifest block, then reads and concatenates the data blocks. =retrieve-blob-verified= does the same but re-hashes the result and signals an error if it does not match the expected hash. =retrieve-blob-via-peer= fetches missing blocks from a remote peer before retrieving locally.
+
+* Checking and Deleting Blobs
+
+#+begin_src lisp
+;; Check if a blob exists in the block store
+(kairos/blob:blob-exists-p *block-store* *ref*)
+;; => T
+
+;; Delete a blob and all its blocks
+(kairos/blob:delete-blob *block-store* *ref*)
+#+end_src
+
+=delete-blob= removes the manifest block and all data blocks referenced by it. Be careful: if another blob shares a data block (which can happen with block-level deduplication), deleting one blob may remove a block still needed by another. Use =delete-blob= only when you are sure no other blob references the same blocks.
+
+* Referencing Blobs in Datoms
+
+Use =make-blob-attribute= to define a schema attribute that is intended to hold blob references:
+
+#+begin_src lisp
+;; Define a schema attribute for image references
+(kairos/blob:make-blob-attribute :post/cover-image
+                                 :cardinality :db.card/one
+                                 :doc "Hash of the cover image blob")
+#+end_src
+
+Then store the blob and reference its hex hash in a datom:
+
+#+begin_src lisp
+(let ((ref (kairos/blob:store-blob *block-store*
+                                   #(255 216 255 224 ...))))
+  (kairos:transact
+   (list (kairos:make-datom 100 :post/cover-image
+                            (kairos/blob:blob-ref-hex ref)))))
+#+end_src
+
+* Deduplication
+
+Because blobs are content-addressed, storing the same bytes twice is a no-op. The second call returns a =blob-ref= with the same hex hash and does not write any new data:
+
+#+begin_src lisp
+(let ((r1 (kairos/blob:store-blob *store* #(1 2 3)))
+      (r2 (kairos/blob:store-blob *store* #(1 2 3))))
+  (string= (kairos/blob:blob-ref-hex r1)
+           (kairos/blob:blob-ref-hex r2)))
+;; => T
+#+end_src
+
+* The Block Store Layer
+
+The =kairos/storage/block= package provides the low-level content-addressed block store that the blob layer builds on. A block store is an addressable collection of fixed-size blocks, each identified by a =block-id= derived from the block's hash.
+
+** Block Store Types
+
+| Constructor              | Description                          |
+|--------------------------+--------------------------------------|
+| =make-file-block-store=  | Persistent block store on disk       |
+| =make-memory-block-store=| In-memory block store (for testing)  |
+
+Both implement the =block-store= interface.
+
+** Block Store Operations
+
+#+begin_src lisp
+;; Put a block into the store
+(kairos/storage/block:block-store-put *store* data)
+;; => block-id
+
+;; Get a block by its ID
+(kairos/storage/block:block-store-get *store* block-id)
+;; => (vector unsigned-byte 8)
+
+;; Get a block and verify its hash
+(kairos/storage/block:block-store-get-verified *store* block-id)
+
+;; Check if a block exists
+(kairos/storage/block:block-store-exists-p *store* block-id)
+;; => T
+
+;; List all block IDs in the store
+(kairos/storage/block:block-store-list *store*)
+;; => (block-id ...)
+
+;; Delete a block
+(kairos/storage/block:block-store-delete *store* block-id)
+
+;; Verify a block's integrity independently
+(kairos/storage/block:verify-block *store* block-id)
+#+end_src
+
+** Block IDs
+
+A =block-id= is the content address of a block. The following operations are available:
+
+#+begin_src lisp
+;; Create a block-id from raw bytes
+(kairos/storage/block:make-block-id #(1 2 3 4))
+;; => block-id
+
+;; Compare two block IDs
+(kairos/storage/block:block-id= id1 id2)
+;; => T
+
+;; Get the hash value of a block-id
+(kairos/storage/block:block-id-hash block-id)
+
+;; Get the string representation
+(kairos/storage/block:block-id-string block-id)
+;; => "a1b2c3d4..."
+
+;; Get the raw data stored in a block
+(kairos/storage/block:block-data block)
+#+end_src
+
+The default block size is controlled by =*default-block-size*=, which defaults to 4096 bytes. Blobs larger than this are split across multiple blocks.
+
+* Block Layout
+
+Blobs are split into fixed-size blocks (default 4096 bytes, controlled by =*default-block-size*=) and stored in the block store. A manifest block records the list of data block IDs for each blob. This allows:
+- Efficient storage of large files (no need to load the entire file into memory).
+- Partial reads (read only the blocks you need).
+- Streaming (read blocks sequentially).
+
+* MIME Types
+
+A =blob-ref= can carry a MIME type. Pass it when storing:
+
+#+begin_src lisp
+(kairos/blob:store-blob *block-store* data :mime-type "image/jpeg")
+#+end_src
+
+You can then read it back with =blob-ref-mime-type=. Alternatively, store the MIME type as a separate datom attribute if you prefer to keep it in the database:
+
+#+begin_src lisp
+(let ((ref (kairos/blob:store-blob *block-store* data :mime-type "image/jpeg")))
+  (kairos:transact
+   (list (kairos:make-datom 100 :post/cover-image (kairos/blob:blob-ref-hex ref))
+         (kairos:make-datom 100 :post/cover-mime "image/jpeg"))))
+#+end_src
+
+* Garbage Collection
+
+Blobs are not automatically garbage collected. To remove unreferenced blobs, you must:
+1. Identify all blob hashes referenced in the database.
+2. Compare against the blobs in the block store (using =block-store-list=).
+3. Delete unreferenced blocks (using =delete-blob= or =block-store-delete=).
+
+This is a manual operation because determining which blobs are "referenced" requires application-level knowledge of which attributes hold blob hashes.
+
+* API Summary
+
+** kairos/blob
+
+| Symbol                       | Signature                                          | Description                          |
+|------------------------------+----------------------------------------------------+--------------------------------------|
+| =blob-ref=                   | structure                                          | Blob reference object                |
+| =blob-ref-hex=               | (blob-ref) -> string                               | Hex hash string                      |
+| =blob-ref-from-hex=          | (string) -> blob-ref                               | Reconstruct from hex                 |
+| =blob-ref-size=              | (blob-ref) -> integer                              | Blob size in bytes                   |
+| =blob-ref-mime-type=         | (blob-ref) -> string                               | MIME type                            |
+| =blob-ref-block-id=          | (blob-ref) -> block-id                             | Manifest block ID                    |
+| =store-blob=                 | (block-store data &key mime-type) -> blob-ref      | Store a blob                         |
+| =store-blob-and-transact=    | (block-store datoms &key mime-type) -> blob-ref    | Store a blob and transact            |
+| =retrieve-blob=              | (block-store blob-ref) -> vector                   | Retrieve blob data                   |
+| =retrieve-blob-verified=     | (block-store blob-ref) -> vector                   | Retrieve and verify integrity        |
+| =retrieve-blob-via-peer=     | (peer blob-ref) -> vector                          | Retrieve from a peer                 |
+| =blob-exists-p=              | (block-store blob-ref) -> boolean                  | Check if blob exists                 |
+| =delete-blob=                | (block-store blob-ref) -> t                        | Delete a blob and its blocks         |
+| =make-blob-attribute=        | (name &key cardinality doc) -> attribute           | Define a blob attribute              |
+| =+blob-hash-type+=           | constant                                           | Hash algorithm (default SHA-256)     |
+
+** kairos/storage/block
+
+| Symbol                    | Signature                                          | Description                          |
+|---------------------------+----------------------------------------------------+--------------------------------------|
+| =block-store=             | interface                                          | Block store protocol                 |
+| =make-file-block-store=   | (path &key block-size) -> block-store              | File-backed block store              |
+| =make-memory-block-store= | (&key block-size) -> block-store                   | In-memory block store                |
+| =block-store-put=         | (block-store data) -> block-id                     | Store a block                        |
+| =block-store-get=         | (block-store block-id) -> vector                   | Retrieve a block                     |
+| =block-store-get-verified=| (block-store block-id) -> vector                   | Retrieve and verify                  |
+| =block-store-exists-p=    | (block-store block-id) -> boolean                  | Check if block exists                |
+| =block-store-list=        | (block-store) -> list                              | List all block IDs                   |
+| =block-store-delete=      | (block-store block-id) -> t                        | Delete a block                       |
+| =verify-block=            | (block-store block-id) -> boolean                  | Verify block integrity               |
+| =block-id=                | structure                                          | Block identifier                     |
+| =make-block-id=           | (data) -> block-id                                 | Create a block-id from data          |
+| =block-id==               | (id1 id2) -> boolean                               | Compare two block IDs                |
+| =block-id-hash=           | (block-id) -> hash                                 | Get hash value                       |
+| =block-id-string=         | (block-id) -> string                               | String representation                |
+| =block-data=              | (block) -> vector                                  | Raw block data                       |
+| =*default-block-size*=    | integer                                            | Default block size (4096)            |

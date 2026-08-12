@@ -1,0 +1,380 @@
+#+title: Getting Started with Kairos
+
+* Installation
+
+Kairos requires SBCL (recommended) or another modern Common Lisp implementation, ASDF 3+, and Quicklisp.
+
+** Dependencies
+
+Kairos depends on the following libraries, all available via Quicklisp:
+
+| Library         | Purpose                                      |
+|-----------------+----------------------------------------------|
+| bordeaux-threads | Portable threading                           |
+| ironclad        | SHA-256 hashing for content-addressed blocks |
+| cl-ppcre        | Regular expressions                          |
+| iolib           | TCP sockets for wire protocol                |
+| cl-conspack     | Binary serialization                         |
+| babel           | UTF-8 encoding                               |
+| ieee-floats     | Float encoding                               |
+| cl-fad          | Filesystem operations                        |
+| sb-posix        | fsync for WAL durability                     |
+
+** Loading Kairos
+
+#+begin_src lisp
+(ql:quickload :kairos)
+#+end_src
+
+The =kairos= package re-exports the public API from =kairos/api=. Application code should use only the =kairos= package; internal sub-packages (=kairos/transactor=, =kairos/schema=, =kairos/datom=, etc.) are implementation details but may be useful for advanced use cases.
+
+* Connecting to a Database
+
+** connect
+
+The =connect= function establishes a connection to a Kairos database. It creates a peer (for reads) and a transactor (for writes), binds the dynamic variables =*peer*=, =*transactor*=, and =*rule-db*=, and returns the peer.
+
+Signature:
+
+#+begin_src lisp
+(kairos:connect path &key (cache-capacity 4096) schema)
+#+end_src
+
+Arguments:
+
+| Argument        | Type             | Default | Description                                              |
+|-----------------+------------------+---------+----------------------------------------------------------|
+| =path=          | string or =:memory= | (none)  | Filesystem path to the database, or =:memory= for in-memory |
+| =cache-capacity= | integer          | 4096    | Maximum number of entries in the peer LRU cache          |
+| =schema=        | schema object    | nil     | Pre-existing schema; if nil, an empty schema is created  |
+
+If =path= does not exist, a new empty database is created. If =schema= is provided, it is used as the initial schema; otherwise an empty schema is created via =kairos/schema:make-schema=.
+
+#+begin_src lisp
+;; Connect to a file-backed database
+(kairos:connect "/data/mydb")
+
+;; Connect with a larger cache
+(kairos:connect "/data/mydb" :cache-capacity 16384)
+
+;; Connect to an in-memory database (for testing)
+(kairos:connect :memory)
+
+;; Connect with a pre-defined schema
+(kairos:connect :memory :schema my-schema)
+#+end_src
+
+** disconnect
+
+The =disconnect= function flushes the peer cache and clears the dynamic variables.
+
+#+begin_src lisp
+(kairos:disconnect)
+#+end_src
+
+Calling =disconnect= when no connection is active is safe; it is a no-op.
+
+** with-db
+
+The =with-db= macro connects to a database, executes a body of code, and disconnects automatically. It preserves any previous connection state via =unwind-protect=, restoring it after the body completes.
+
+Signature:
+
+#+begin_src lisp
+(kairos:with-db (path &key (cache-capacity 4096) schema) &body body)
+#+end_src
+
+#+begin_src lisp
+(kairos:with-db (:memory :schema my-schema)
+  (kairos:transact (list (kairos:make-datom 1 :person/name "Alice")))
+  (kairos:q :select (?name)
+            :where ((?p :person/name ?name))))
+;; => (("Alice"))
+;; Connection is automatically closed after the body exits
+#+end_src
+
+* Defining a Schema
+
+Before transacting data, you must define a schema. A schema is a collection of attribute definitions. Each attribute declares a name, value type, cardinality, and optional constraints.
+
+** defattribute
+
+The =defattribute= macro creates an =attribute= object. It does not register the attribute in any schema by itself; you must collect attributes into a schema (via =defschema= or =make-schema=) and pass it to =connect=.
+
+Signature:
+
+#+begin_src lisp
+(kairos:defattribute name type &optional (cardinality :db.card/one) &rest keys)
+#+end_src
+
+Arguments:
+
+| Argument       | Type                | Default          | Description                                     |
+|----------------+---------------------+------------------+-------------------------------------------------|
+| =name=         | keyword symbol      | (none)           | Attribute name, e.g. =:person/name=             |
+| =type=         | keyword             | (none)           | Value type, e.g. =:db.type/string=              |
+| =cardinality=  | keyword             | =:db.card/one=   | =:db.card/one= or =:db.card/many=               |
+| =keys=         | keyword-value pairs | (none)           | Additional initargs: =:unique=, =:doc=, =:indexed=, =:history= |
+
+The =:unique= key accepts =nil= (default), =:identity= (upsert), or =:unique= (enforced uniqueness). The =:indexed= key defaults to =t=. The =:history= key defaults to =t=.
+
+#+begin_src lisp
+(kairos:defattribute :person/name :db.type/string :db.card/one
+  :doc "A person's full name")
+
+(kairos:defattribute :person/email :db.type/string :db.card/one
+  :unique :identity
+  :doc "Unique email address")
+
+(kairos:defattribute :person/age :db.type/integer :db.card/one)
+
+(kairos:defattribute :person/friends :db.type/ref :db.card/many
+  :doc "References to other person entities")
+#+end_src
+
+** defschema
+
+The =defschema= macro creates a =schema= object from multiple attribute specifications. Each specification is a list whose elements are the arguments to =defattribute=.
+
+#+begin_src lisp
+(defvar *my-schema*
+  (kairos:defschema
+    (:person/name :db.type/string :db.card/one :doc "Full name")
+    (:person/email :db.type/string :db.card/one :unique :identity)
+    (:person/age :db.type/integer :db.card/one)
+    (:person/friends :db.type/ref :db.card/many)))
+#+end_src
+
+This is equivalent to calling =kairos/schema:make-schema= with individual =defattribute= results.
+
+** Programmatic Schema Construction
+
+You can also build schemas programmatically using the =kairos/schema= package directly:
+
+#+begin_src lisp
+(defvar *my-schema*
+  (kairos/schema:make-schema
+   (make-instance 'kairos/schema:attribute
+                  :name :person/name
+                  :type kairos/schema:+type-string+
+                  :cardinality kairos/schema:+card-one+)
+   (make-instance 'kairos/schema:attribute
+                  :name :person/age
+                  :type kairos/schema:+type-integer+
+                  :cardinality kairos/schema:+card-one+)))
+#+end_src
+
+* Transacting Data
+
+Data in Kairos is stored as datoms: 5-tuples of (entity, attribute, value, transaction-id, added-p). Use =make-datom= to create datoms and =transact= to commit them.
+
+** make-datom
+
+Signature:
+
+#+begin_src lisp
+(kairos:make-datom e a v &optional (tx 0) (added-p t))
+#+end_src
+
+The =tx= and =added-p= parameters are optional. By default, =tx= is 0 (the transactor overwrites this with the real transaction ID) and =added-p= is =t= (assertion). Set =added-p= to =nil= for a retraction.
+
+#+begin_src lisp
+(kairos:make-datom 1 :person/name "Alice")
+;; => #S(DATOM :E 1 :A :PERSON/NAME :V "Alice" :TX 0 :ADDED-P T)
+#+end_src
+
+** transact
+
+The =transact= function applies a list of datoms as a single atomic transaction. It uses the current =*transactor*= (bound by =connect= or =with-db=). Returns the new database basis (a basis-view).
+
+#+begin_src lisp
+(kairos:transact
+ (list (kairos:make-datom 1 :person/name "Alice")
+       (kairos:make-datom 1 :person/email "alice@example.com")
+       (kairos:make-datom 1 :person/age 30)))
+#+end_src
+
+Each transaction:
+1. Validates all datoms against the schema (type checking, attribute existence).
+2. Appends to the write-ahead log (if a WAL is configured) and fsyncs for durability.
+3. Applies all datoms to the four indexes (EAVT, AEVT, AVET, VAET).
+4. Publishes the new database basis.
+
+For =:db.card/one= attributes, asserting a new value automatically retracts the old one. For =:db.card/many= attributes, each assertion adds a new value without retracting existing ones.
+
+Calling =transact= without a connected transactor signals an error.
+
+* Querying Data
+
+** q
+
+The =q= macro executes a Datalog query against the current database. It uses the current =*peer*= for the database view and =*rule-db*= for rule expansion.
+
+Signature:
+
+#+begin_src lisp
+(kairos:q :select (?var ...) :where (clause ...) &key :in :with :order-by :limit :offset)
+#+end_src
+
+Arguments:
+
+| Key          | Description                                              |
+|--------------+----------------------------------------------------------|
+| =:select=    | List of return variables (required)                      |
+| =:where=     | List of Datalog clauses (required)                       |
+| =:in=        | Input variables (for parameterized queries)              |
+| =:with=      | Variables to keep but not return                         |
+| =:order-by=  | Ordering specification                                   |
+| =:limit=     | Maximum number of rows to return                         |
+| =:offset=    | Number of rows to skip                                   |
+
+Returns a list of result rows, where each row is a list of values matching the =:select= variables.
+
+#+begin_src lisp
+(kairos:q :select (?name ?email)
+          :where ((?p :person/name ?name)
+                  (?p :person/email ?email)))
+;; => (("Alice" "alice@example.com"))
+#+end_src
+
+** q-first
+
+The =q-first= macro takes the same arguments as =q= but returns only the first result row, or =nil= if there are no results.
+
+#+begin_src lisp
+(kairos:q-first :select (?name)
+                :where ((?p :person/name ?name)))
+;; => ("Alice")
+#+end_src
+
+** q-all
+
+The =q-all= macro is an explicit alias for =q=. It returns all result rows. Use it for readability when you expect multiple results.
+
+#+begin_src lisp
+(kairos:q-all :select (?name)
+              :where ((?p :person/name ?name)))
+;; => (("Alice") ("Bob") ("Charlie"))
+#+end_src
+
+* Entity Lookup
+
+** entity
+
+The =entity= function returns the entity with the given ID as a property list (plist). Each attribute-value pair is included as a key-value pair in the plist.
+
+#+begin_src lisp
+(kairos:entity 1)
+;; => (:person/name "Alice" :person/email "alice@example.com" :person/age 30)
+
+(getf (kairos:entity 1) :person/name)
+;; => "Alice"
+#+end_src
+
+** touch
+
+The =touch= function ensures all attributes of an entity are loaded from the database. In the current implementation, =entity= already loads everything eagerly, so =touch= is a no-op that simply returns its argument.
+
+#+begin_src lisp
+(kairos:touch (kairos:entity 1))
+;; => (:person/name "Alice" :person/email "alice@example.com" :person/age 30)
+#+end_src
+
+* Database Views
+
+Kairos provides several functions for obtaining database views, which are the foundation for time-travel queries. These are covered in detail in later chapters.
+
+| Function      | Signature             | Description                                          |
+|---------------+-----------------------+------------------------------------------------------|
+| =db=          | (db)                  | Current database basis (only active datoms)          |
+| =db-as-of=    | (db-as-of tx-id)      | View pinned to a past transaction                    |
+| =db-since=    | (db-since tx-id)      | View containing only datoms after the given tx-id    |
+| =db-history=  | (db-history)          | Full historical view including retractions           |
+| =db-basis=    | (db-basis)            | Current basis token (the latest transaction ID)      |
+
+#+begin_src lisp
+(kairos:db-basis)
+;; => 3
+
+(kairos:db-as-of 1)
+;; => #S(BASIS-VIEW ...)
+
+(kairos:db-history)
+;; => #S(BASIS-VIEW :HISTORY-P T ...)
+#+end_src
+
+* Error Handling
+
+All errors in Kairos are subtypes of =kairos-error=. The following error conditions are exported from the =kairos= package:
+
+| Condition              | When Signaled                                           |
+|------------------------+---------------------------------------------------------|
+| =kairos-error=         | Root condition for all Kairos errors                    |
+| =transaction-conflict= | Transaction conflicts with another that committed first |
+| =query-error=          | Query parsing, compilation, or execution error          |
+
+Additional conditions from =kairos/conditions= include =unknown-attribute= (signaled when a datom references an unregistered attribute) and =type-mismatch= (signaled when a value does not conform to its attribute's declared type).
+
+#+begin_src lisp
+(handler-case
+    (kairos:transact (list (kairos:make-datom 1 :unknown/attr "value")))
+  (kairos:kairos-error (e)
+    (format t "Kairos error: ~A~%" e)))
+#+end_src
+
+* Complete Example
+
+Here is a complete end-to-end example:
+
+#+begin_src lisp
+(ql:quickload :kairos)
+
+;; Define a schema
+(defvar *schema*
+  (kairos:defschema
+    (:person/name :db.type/string :db.card/one :doc "Full name")
+    (:person/email :db.type/string :db.card/one :unique :identity)
+    (:person/age :db.type/integer :db.card/one)
+    (:person/friends :db.type/ref :db.card/many)))
+
+;; Connect and work with the database
+(kairos:with-db (:memory :schema *schema*)
+  ;; Transact some data
+  (kairos:transact
+   (list (kairos:make-datom 1 :person/name "Alice")
+         (kairos:make-datom 1 :person/email "alice@example.com")
+         (kairos:make-datom 1 :person/age 30)
+         (kairos:make-datom 2 :person/name "Bob")
+         (kairos:make-datom 2 :person/email "bob@example.com")
+         (kairos:make-datom 2 :person/age 25)
+         (kairos:make-datom 1 :person/friends 2)))
+
+  ;; Query: find all names and emails
+  (kairos:q :select (?name ?email)
+            :where ((?p :person/name ?name)
+                    (?p :person/email ?email)))
+  ;; => (("Alice" "alice@example.com") ("Bob" "bob@example.com"))
+
+  ;; Query: find Alice's friends' names
+  (kairos:q :select (?friend-name)
+            :where ((?p :person/name "Alice")
+                    (?p :person/friends ?f)
+                    (?f :person/name ?friend-name)))
+  ;; => (("Bob"))
+
+  ;; Entity lookup
+  (getf (kairos:entity 1) :person/name)
+  ;; => "Alice"
+
+  ;; Check the current basis
+  (kairos:db-basis)
+  ;; => 1
+  )
+#+end_src
+
+* Next Steps
+
+Continue to the next chapters for detailed coverage of:
+- [[file:02-data-model.org][The Data Model]] - datoms, entities, value types, indexes
+- [[file:03-schema.org][Schema Definition]] - attributes, types, cardinality, uniqueness
+- [[file:04-transactions.org][Transactions]] - atomic writes, retractions, with-transaction

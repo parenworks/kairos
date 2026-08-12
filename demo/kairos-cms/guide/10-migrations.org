@@ -1,0 +1,195 @@
+#+title: Schema Migration
+
+* Why Migrations
+
+As your application evolves, you may need to:
+- Add new attributes to the schema.
+- Rename existing attributes.
+- Backfill data for new attributes.
+- Remove deprecated attributes.
+
+Kairos provides a migration framework in the =kairos/migration= package for these operations. Migrations are tracked in the database itself so that each migration is applied exactly once.
+
+* Migration Objects
+
+A migration is a named, self-describing operation. The =migration= structure has three readers:
+
+| Reader                  | Returns   | Description                              |
+|-------------------------+-----------+------------------------------------------|
+| =migration-name=        | string    | Unique name for the migration            |
+| =migration-description= | string    | Human-readable description               |
+| =migration-applied-p=   | boolean   | Whether this migration has been applied  |
+
+* Creating Migrations
+
+** Generic Migration
+
+Use =make-migration= when you need full control over the apply logic:
+
+#+begin_src lisp
+(kairos/migration:make-migration
+ :name "add-user-bio"
+ :description "Add :user/bio attribute and backfill empty strings"
+ :apply (lambda (db schema)
+          (let ((new-attr (make-instance 'kairos/schema:attribute
+                                          :name :user/bio
+                                          :type :db.type/string
+                                          :cardinality :db.card/one)))
+            (kairos/schema:register-attribute schema new-attr)
+            (let ((user-ids (kairos:q :select ?u
+                                      :where ((?u :user/name ?name)))))
+              (dolist (uid user-ids)
+                (kairos:transact
+                 (list (kairos:make-datom (first uid) :user/bio ""))))))))
+#+end_src
+
+** Add Attribute Migration
+
+=make-add-attribute-migration= creates a migration that registers a new attribute and optionally backfills a default value:
+
+#+begin_src lisp
+(kairos/migration:make-add-attribute-migration
+ :name "add-post-published-at"
+ :description "Add :post/published-at timestamp"
+ :attribute :post/published-at
+ :type :db.type/integer
+ :cardinality :db.card/one)
+#+end_src
+
+** Remove Attribute Migration
+
+=make-remove-attribute-migration= creates a migration that retracts all datoms for an attribute and removes it from the schema:
+
+#+begin_src lisp
+(kairos/migration:make-remove-attribute-migration
+ :name "remove-post-legacy-field"
+ :description "Remove the deprecated :post/legacy-field attribute"
+ :attribute :post/legacy-field)
+#+end_src
+
+** Rename Attribute Migration
+
+=make-rename-attribute-migration= creates a migration that copies all datoms from the old attribute to the new one, retracts the old datoms, and updates the schema:
+
+#+begin_src lisp
+(kairos/migration:make-rename-attribute-migration
+ :name "rename-tags-to-labels"
+ :description "Rename :post/tags to :post/labels"
+ :old-attribute :post/tags
+ :new-attribute :post/labels)
+#+end_src
+
+This is equivalent to the manual four-step process:
+1. Register the new attribute.
+2. Copy all datoms from the old attribute to the new one.
+3. Retract all datoms from the old attribute.
+4. Remove the old attribute from the schema.
+
+** Backfill Migration
+
+=make-backfill-migration= creates a migration that runs an arbitrary function to populate data, without changing the schema:
+
+#+begin_src lisp
+(kairos/migration:make-backfill-migration
+ :name "backfill-user-display-name"
+ :description "Set :user/display-name from :user/name where missing"
+ :backfill (lambda (db schema)
+             (let ((users (kairos:q :select ?e ?name
+                                    :where ((?e :user/name ?name)
+                                            (:not (?e :user/display-name _)))))))
+               (dolist (row users)
+                 (kairos:transact
+                  (list (kairos:make-datom (first row)
+                                           :user/display-name
+                                           (second row))))))))
+#+end_src
+
+* Applying Migrations
+
+#+begin_src lisp
+;; Apply a single migration
+(kairos/migration:apply-migration db migration)
+
+;; Apply a list of migrations in order
+(kairos/migration:apply-migrations db (list mig1 mig2 mig3))
+#+end_src
+
+=apply-migrations= iterates over the list and applies each migration whose =migration-applied-p= returns false. Migrations that were already applied are skipped, so the list is safe to run repeatedly.
+
+* Migration Tracking
+
+Each migration is recorded in the database with its name, description, and the transaction ID at which it was applied. This prevents re-applying migrations.
+
+#+begin_src lisp
+;; Check which migrations have been applied
+(kairos/migration:applied-migrations db)
+;; => (("add-user-bio" . 42) ("rename-tags-to-labels" . 55))
+
+;; Check if a specific migration was applied
+(kairos/migration:migration-applied-p db "add-user-bio")
+;; => T
+#+end_src
+
+=applied-migrations= returns an alist of migration names to the transaction ID at which they were applied. =migration-applied-p= is a convenience predicate that checks a single name.
+
+* A Complete Example
+
+#+begin_src lisp
+;; Define a set of migrations
+(defvar *migrations*
+  (list
+   (kairos/migration:make-add-attribute-migration
+    :name "add-user-bio"
+    :description "Add :user/bio attribute"
+    :attribute :user/bio
+    :type :db.type/string
+    :cardinality :db.card/one)
+   (kairos/migration:make-backfill-migration
+    :name "backfill-user-bio"
+    :description "Backfill empty bio strings for existing users"
+    :backfill (lambda (db schema)
+                (let ((users (kairos:q :select ?u
+                                       :where ((?u :user/name _)))))
+                  (dolist (row users)
+                    (kairos:transact
+                     (list (kairos:make-datom (first row)
+                                              :user/bio "")))))))
+   (kairos/migration:make-rename-attribute-migration
+    :name "rename-tags-to-labels"
+    :description "Rename :post/tags to :post/labels"
+    :old-attribute :post/tags
+    :new-attribute :post/labels)))
+
+;; Apply them all (idempotent)
+(kairos/migration:apply-migrations db *migrations*)
+
+;; Verify
+(kairos/migration:applied-migrations db)
+;; => (("add-user-bio" . 10) ("backfill-user-bio" . 11) ("rename-tags-to-labels" . 12))
+#+end_src
+
+* Best Practices
+
+- Always test migrations on a copy of production data.
+- Write migrations to be idempotent (safe to run twice). The framework skips already-applied migrations, but the apply function itself should also be safe if re-run.
+- Keep migrations small and focused on one change.
+- Never delete data in a migration without a backup.
+- Version your migrations and apply them in order.
+- Use the specialized constructors (=make-add-attribute-migration=, =make-rename-attribute-migration=, etc.) instead of =make-migration= when possible, since they handle the common cases correctly.
+
+* API Summary
+
+| Symbol                              | Signature                                          | Description                          |
+|-------------------------------------+----------------------------------------------------+--------------------------------------|
+| =migration=                         | structure                                          | Migration object                     |
+| =make-migration=                    | (&key name description apply) -> migration         | Create a generic migration           |
+| =make-add-attribute-migration=      | (&key ...) -> migration                            | Create an add-attribute migration    |
+| =make-remove-attribute-migration=   | (&key ...) -> migration                            | Create a remove-attribute migration  |
+| =make-rename-attribute-migration=   | (&key ...) -> migration                            | Create a rename-attribute migration  |
+| =make-backfill-migration=           | (&key ...) -> migration                            | Create a backfill-only migration     |
+| =migration-name=                    | (migration) -> string                              | Get migration name                   |
+| =migration-description=             | (migration) -> string                              | Get migration description            |
+| =migration-applied-p=               | (migration) -> boolean                             | Check if applied                     |
+| =apply-migration=                   | (db migration) -> t                                | Apply one migration                  |
+| =apply-migrations=                  | (db migrations) -> t                               | Apply a list of migrations           |
+| =applied-migrations=                | (db) -> alist                                      | List all applied migrations          |

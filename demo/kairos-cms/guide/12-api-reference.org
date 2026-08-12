@@ -1,0 +1,454 @@
+#+title: API Reference
+
+* Core API (kairos)
+
+The =kairos= package is the high-level entry point for most applications. It re-exports the most commonly used symbols from the sub-packages and provides convenience macros for schema definition, transactions, and queries.
+
+** Connection Management
+
+| Symbol          | Signature                                          | Description                          |
+|-----------------+----------------------------------------------------+--------------------------------------|
+| =connect=       | (path &key cache-capacity schema) -> connection    | Connect to or create a database      |
+| =disconnect=    | () -> t                                            | Disconnect and close resources       |
+| =with-db=       | ((path &key cache-capacity schema) &body body)     | Connect, run body, disconnect        |
+
+#+begin_src lisp
+;; Connect to a file-backed database
+(kairos:connect "/data/mydb" :cache-capacity 10000)
+
+;; Connect with an inline schema
+(kairos:connect "/data/mydb"
+  :schema (kairos/schema:make-schema
+           (kairos/schema:make-attribute :user/name :db.type/string)))
+
+;; with-db ensures cleanup
+(kairos:with-db ("/data/mydb" :cache-capacity 10000)
+  (kairos:transact (list (kairos:make-datom 1 :user/name "Alice")))
+  (kairos:q :select ?name :where ((?e :user/name ?name))))
+
+;; Disconnect when finished
+(kairos:disconnect)
+#+end_src
+
+** Database Snapshots and Time Travel
+
+| Symbol       | Signature                       | Description                          |
+|--------------+---------------------------------+--------------------------------------|
+| =db=         | () -> database                  | Get current database basis           |
+| =db-as-of=   | (tx-id) -> database             | Historical snapshot as of a tx       |
+| =db-since=   | (tx-id) -> database             | Changes since a tx                   |
+| =db-history= | () -> list                      | Full transaction history             |
+| =db-basis=   | () -> basis                     | Get current basis                    |
+
+#+begin_src lisp
+;; Current database value
+(kairos:db)
+
+;; Snapshot as of transaction 100
+(kairos:db-as-of 100)
+
+;; Everything that changed since transaction 100
+(kairos:db-since 100)
+
+;; Full history of all transactions
+(kairos:db-history)
+
+;; Current basis (monotonic transaction counter)
+(kairos:db-basis)
+#+end_src
+
+** Schema Definition
+
+| Symbol         | Signature                                                        | Description                          |
+|----------------+------------------------------------------------------------------+--------------------------------------|
+| =defattribute= | (name type &optional (cardinality :db.card/one) &key unique doc indexed) | Define an attribute          |
+| =defschema=    | (&body attributes)                                               | Define a complete schema             |
+
+#+begin_src lisp
+;; Define a single attribute
+(kairos:defattribute :user/name :db.type/string :db.card/one
+  :unique :db.unique/identity
+  :doc "User display name"
+  :indexed t)
+
+;; Define a complete schema inline
+(kairos:defschema
+  (:user/name    :db.type/string :db.card/one :unique :db.unique/identity)
+  (:user/email   :db.type/string :db.card/one :unique :db.unique/identity)
+  (:user/age     :db.type/integer :db.card/one)
+  (:post/author  :db.type/ref :db.card/one)
+  (:post/tags    :db.type/ref :db.card/many))
+#+end_src
+
+** Transactions
+
+| Symbol              | Signature                                          | Description                          |
+|---------------------+----------------------------------------------------+--------------------------------------|
+| =transact=          | (datoms) -> tx-id                                  | Apply a batch of datoms              |
+| =with-transaction=  | (&body body)                                       | Read-modify-write transaction macro  |
+| =make-datom=        | (entity attribute value &key tx added-p) -> datom  | Create a datom                       |
+
+#+begin_src lisp
+;; Simple transaction
+(kairos:transact
+ (list (kairos:make-datom 1 :user/name "Alice")
+       (kairos:make-datom 1 :user/email "alice@example.com")))
+
+;; Retract a datom by setting :added-p nil
+(kairos:transact
+ (list (kairos:make-datom 1 :user/name "Alice" :added-p nil)))
+
+;; Read-modify-write transaction
+(kairos:with-transaction
+  (let ((age (kairos:q-first :select ?a
+                             :where ((1 :user/age ?a)))))
+    (kairos:transact
+     (list (kairos:make-datom 1 :user/age (1+ age))))))
+#+end_src
+
+** Queries
+
+| Symbol     | Signature                                          | Description                          |
+|------------+----------------------------------------------------+--------------------------------------|
+| =q=        | (&rest args) -> results                            | Datalog query macro                  |
+| =q-first=  | (&rest args) -> result                             | Like =q= but returns first result    |
+| =q-all=    | (&rest args) -> results                            | Like =q= but returns all results     |
+| =defrule=  | (head &body body)                                  | Define a Datalog rule                |
+
+The =q= macro accepts the following keyword arguments: =:select=, =:where=, =:in=, =:with=, =:order-by=, =:limit=, and =:offset=.
+
+#+begin_src lisp
+;; Basic query
+(kairos:q :select ?name
+          :where ((?e :user/name ?name)))
+
+;; Query with join and input binding
+(kairos:q :select ?title ?name
+          :in ?author-name
+          :where ((?p :post/author ?a)
+                  (?a :user/name ?author-name)
+                  (?p :post/title ?title)
+                  (?a :user/name ?name))
+  "Alice")
+
+;; Ordered and limited
+(kairos:q :select ?name ?age
+          :where ((?e :user/name ?name) (?e :user/age ?age))
+          :order-by ((?age :desc))
+          :limit 10
+          :offset 0)
+
+;; Get just the first result
+(kairos:q-first :select ?name
+                :where ((?e :user/name ?name)))
+
+;; Get all results as a flat list
+(kairos:q-all :select ?name
+              :where ((?e :user/name ?name)))
+
+;; Define a reusable rule
+(kairos:defrule (author-of ?p ?name)
+  (?p :post/author ?a)
+  (?a :user/name ?name))
+#+end_src
+
+** Entity Access
+
+| Symbol        | Signature                       | Description                          |
+|---------------+---------------------------------+--------------------------------------|
+| =entity=      | (eid) -> plist                  | Get entity as plist of attr-value    |
+| =touch=       | (entity-plist) -> plist         | Return the entity plist              |
+
+#+begin_src lisp
+;; Get an entity as a plist
+(kairos:entity 1)
+;; => (:USER/NAME "Alice" :USER/EMAIL "alice@example.com")
+
+;; touch returns the same plist (realizes lazy lookups)
+(kairos:touch (kairos:entity 1))
+#+end_src
+
+** Datom Structure
+
+| Symbol          | Signature                       | Description                          |
+|-----------------+---------------------------------+--------------------------------------|
+| =datom=         | structure                       | Datom structure                      |
+| =make-datom=    | (entity attribute value &key tx added-p) -> datom | Create a datom         |
+| =datom-e=       | (datom) -> eid                  | Get entity ID                        |
+| =datom-a=       | (datom) -> attribute            | Get attribute                        |
+| =datom-v=       | (datom) -> value                | Get value                            |
+| =datom-tx=      | (datom) -> tx-id                | Get transaction ID                   |
+
+#+begin_src lisp
+(let ((d (kairos:make-datom 1 :user/name "Alice")))
+  (kairos:datom-e d)  ;; => 1
+  (kairos:datom-a d)  ;; => :USER/NAME
+  (kairos:datom-v d)  ;; => "Alice"
+  (kairos:datom-tx d)) ;; => 5
+#+end_src
+
+** Error Conditions
+
+| Symbol                   | Type      | Description                          |
+|--------------------------+-----------+--------------------------------------|
+| =kairos-error=           | condition | Base error condition                 |
+| =transaction-conflict=   | condition | Transaction conflict condition       |
+| =query-error=            | condition | Query error condition                |
+
+#+begin_src lisp
+(handler-case
+    (kairos:transact (list (kairos:make-datom 1 :user/name "Alice")))
+  (kairos:transaction-conflict (c)
+    (format t "Conflict: ~a~%" c))
+  (kairos:query-error (c)
+    (format t "Query error: ~a~%" c))
+  (kairos:kairos-error (c)
+    (format t "General error: ~a~%" c)))
+#+end_src
+
+* Sub-Package Reference
+
+Kairos is organized into focused sub-packages. The sections below list the key exports from each.
+
+** kairos/datom
+
+Low-level datom operations.
+
+| Symbol           | Description                              |
+|------------------+------------------------------------------|
+| =datom-added-p=  | Get the added-p flag from a datom        |
+| =datom==         | Compare two datoms for equality          |
+| =encode-datom=   | Serialize a datom to bytes               |
+| =decode-datom=   | Deserialize a datom from bytes           |
+
+** kairos/schema
+
+Schema and attribute definitions.
+
+| Symbol               | Description                              |
+|----------------------+------------------------------------------|
+| =attribute=          | Attribute structure                      |
+| =schema=             | Schema structure                         |
+| =make-schema=        | Create an empty schema                   |
+| =register-attribute= | Register an attribute in a schema        |
+| =schema-attribute=   | Look up an attribute by name             |
+| =+type-string+=      | String type constant                     |
+| =+type-integer+=     | Integer type constant                    |
+| =+type-ref+=         | Reference type constant                  |
+| =+type-boolean+=     | Boolean type constant                    |
+| =+type-instant+=     | Instant type constant                    |
+| =+type-uuid+=        | UUID type constant                       |
+| =+type-bytes+=       | Bytes type constant                      |
+
+** kairos/transactor
+
+Transaction processing.
+
+| Symbol          | Description                              |
+|-----------------+------------------------------------------|
+| =transactor=    | Transactor structure                     |
+| =make-transactor= | Create a transactor                     |
+| =basis=         | Basis structure                          |
+| =make-basis=    | Create a basis                           |
+
+** kairos/peer
+
+Peer (database snapshot) operations.
+
+| Symbol           | Description                              |
+|------------------+------------------------------------------|
+| =peer=           | Peer structure                           |
+| =make-peer=      | Create a peer                            |
+| =peer-connect=   | Connect a peer to a transactor           |
+| =peer-query=     | Run a query on a peer                    |
+| =peer-transact=  | Submit a transaction through a peer      |
+
+** kairos/storage/block
+
+Content-addressed block store.
+
+| Symbol                  | Description                              |
+|-------------------------+------------------------------------------|
+| =block-store=           | Block store interface                    |
+| =make-file-block-store= | File-backed block store                  |
+| =make-memory-block-store= | In-memory block store                  |
+| =block-store-put=       | Store a block                            |
+| =block-store-get=       | Retrieve a block                         |
+| =block-store-get-verified= | Retrieve and verify a block           |
+| =block-store-exists-p=  | Check if a block exists                  |
+| =block-store-list=      | List all block IDs                       |
+| =block-store-delete=    | Delete a block                           |
+| =verify-block=          | Verify block integrity                   |
+| =block-id=              | Block identifier structure               |
+| =make-block-id=         | Create a block-id                        |
+| =block-id==             | Compare two block IDs                    |
+| =block-id-hash=         | Get hash of a block-id                   |
+| =block-id-string=       | String representation of a block-id      |
+| =block-data=            | Raw block data                           |
+| =*default-block-size*=  | Default block size (4096)                |
+
+** kairos/storage/wal
+
+Write-ahead log.
+
+| Symbol       | Description                              |
+|--------------+------------------------------------------|
+| =wal=        | WAL structure                            |
+| =make-wal=   | Create a WAL                             |
+| =wal-append= | Append an entry to the WAL               |
+
+** kairos/storage/btree
+
+B-tree implementation.
+
+| Symbol          | Description                              |
+|-----------------+------------------------------------------|
+| =btree=         | B-tree structure                         |
+| =make-btree=    | Create a B-tree                          |
+| =btree-insert=  | Insert a key-value pair                  |
+
+** kairos/index/eavt, aevt, avet, vaet
+
+Index operations. Each index package provides operations for its respective index ordering.
+
+| Package            | Key exports                              |
+|--------------------+------------------------------------------|
+| =kairos/index/eavt= | EAVT index operations                    |
+| =kairos/index/aevt= | AEVT index operations                    |
+| =kairos/index/avet= | AVET index operations                    |
+| =kairos/index/vaet= | VAET index operations                    |
+
+** kairos/compact
+
+Datom compaction and serialization.
+
+| Symbol          | Description                              |
+|-----------------+------------------------------------------|
+| =pack-datom=    | Serialize a datom to compact bytes       |
+| =unpack-datom=  | Deserialize a datom from compact bytes   |
+
+** kairos/backup
+
+Backup and restore.
+
+| Symbol             | Description                              |
+|--------------------+------------------------------------------|
+| =backup-to-file=   | Create a backup file                     |
+| =restore-from-file=| Restore a database from a backup file    |
+
+** kairos/wire
+
+Wire protocol (TCP server/client). See chapter 09 for full details.
+
+| Symbol                  | Description                              |
+|-------------------------+------------------------------------------|
+| =wire-server=           | Server structure                         |
+| =make-wire-server=      | Create a server                          |
+| =start-server=          | Start the accept loop                    |
+| =stop-server=           | Stop the server                          |
+| =wire-server-running-p= | Check if running                         |
+| =accept-and-handle=     | Handle one connection                    |
+| =wire-client=           | Client structure                         |
+| =make-wire-client=      | Create a client                          |
+| =client-connect=        | Open connection                          |
+| =client-disconnect=     | Close connection                         |
+| =client-connected-p=    | Check if connected                       |
+| =client-send=           | Send raw message                         |
+| =client-query=          | Remote query                             |
+| =client-transact=       | Remote transaction                       |
+| =client-entity=         | Remote entity lookup                     |
+| =client-db-as-of=       | Remote historical snapshot               |
+| =client-db-since=       | Remote changes since tx                  |
+| =client-sync=           | Sync local peer with server              |
+| =client-ping=           | Health check                             |
+
+** kairos/migration
+
+Schema migrations. See chapter 10 for full details.
+
+| Symbol                          | Description                              |
+|---------------------------------+------------------------------------------|
+| =migration=                     | Migration structure                      |
+| =make-migration=                | Create a generic migration               |
+| =make-add-attribute-migration=  | Create an add-attribute migration        |
+| =make-remove-attribute-migration= | Create a remove-attribute migration    |
+| =make-rename-attribute-migration= | Create a rename-attribute migration    |
+| =make-backfill-migration=       | Create a backfill-only migration         |
+| =migration-name=                | Get migration name                       |
+| =migration-description=         | Get migration description                |
+| =migration-applied-p=           | Check if applied                         |
+| =apply-migration=               | Apply one migration                      |
+| =apply-migrations=              | Apply a list of migrations               |
+| =applied-migrations=            | List all applied migrations              |
+
+** kairos/blob
+
+Binary blob storage. See chapter 11 for full details.
+
+| Symbol                    | Description                              |
+|---------------------------+------------------------------------------|
+| =blob-ref=                | Blob reference structure                 |
+| =blob-ref-hex=            | Hex hash string                          |
+| =blob-ref-from-hex=       | Reconstruct from hex                     |
+| =blob-ref-size=           | Blob size in bytes                       |
+| =blob-ref-mime-type=      | MIME type                                |
+| =blob-ref-block-id=       | Manifest block ID                        |
+| =store-blob=              | Store a blob                             |
+| =store-blob-and-transact= | Store a blob and transact                |
+| =retrieve-blob=           | Retrieve blob data                       |
+| =retrieve-blob-verified=  | Retrieve and verify integrity            |
+| =retrieve-blob-via-peer=  | Retrieve from a peer                     |
+| =blob-exists-p=           | Check if blob exists                     |
+| =delete-blob=             | Delete a blob and its blocks             |
+| =make-blob-attribute=     | Define a blob attribute                  |
+| =+blob-hash-type+=        | Hash algorithm constant                  |
+
+** kairos/cache
+
+LRU cache.
+
+| Symbol        | Description                              |
+|---------------+------------------------------------------|
+| =cache=       | Cache structure                          |
+| =make-cache=  | Create a cache                           |
+| =cache-stats= | Get cache hit/miss statistics            |
+
+** kairos/query/*
+
+Query pipeline sub-packages.
+
+| Package                  | Purpose                              |
+|--------------------------+--------------------------------------|
+| =kairos/query/parser=    | Datalog query parser                 |
+| =kairos/query/compiler=  | Query compiler                       |
+| =kairos/query/planner=   | Query planner                        |
+| =kairos/query/executor=  | Query executor                       |
+| =kairos/query/rules=     | Datalog rules                        |
+
+* Package Structure Summary
+
+| Package                  | Purpose                              |
+|--------------------------+--------------------------------------|
+| =kairos=                 | High-level API (re-exports most)     |
+| =kairos/datom=           | Datom structure and operations       |
+| =kairos/schema=          | Schema and attribute definitions     |
+| =kairos/transactor=      | Transaction processing               |
+| =kairos/peer=            | Peer (database snapshot)             |
+| =kairos/query/parser=    | Datalog query parser                 |
+| =kairos/query/compiler=  | Query compiler                       |
+| =kairos/query/planner=   | Query planner                        |
+| =kairos/query/executor=  | Query executor                       |
+| =kairos/query/rules=     | Datalog rules                        |
+| =kairos/index/eavt=      | EAVT index                           |
+| =kairos/index/aevt=      | AEVT index                           |
+| =kairos/index/avet=      | AVET index                           |
+| =kairos/index/vaet=      | VAET index                           |
+| =kairos/storage/block=   | Block store                          |
+| =kairos/storage/btree=   | B-tree implementation                |
+| =kairos/storage/wal=     | Write-ahead log                      |
+| =kairos/compact=         | Compaction and serialization         |
+| =kairos/backup=          | Backup and restore                   |
+| =kairos/wire=            | Wire protocol (TCP server/client)    |
+| =kairos/migration=       | Schema migrations                    |
+| =kairos/blob=            | Binary blob storage                  |
+| =kairos/cache=           | LRU cache                            |

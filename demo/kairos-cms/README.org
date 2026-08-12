@@ -1,0 +1,148 @@
+#+title: Kairos CMS - Demo Application
+#+startup: showall
+#+language: en
+
+* What Is This?
+
+Kairos CMS is a demo web application built on the [[https://github.com/parenworks/kairos][Kairos]] temporal database.
+It is a simple content management system that demonstrates the core
+features of Kairos: immutable EAV storage, Datalog queries, time travel,
+schema management, and blob storage.
+
+The application runs as a standalone web server with an in-memory
+database seeded with sample blog posts, users, and comments. It also
+includes a complete user guide rendered from Org-mode source files.
+
+* Features
+
+- **Blog posts** with titles, body text, tags, and cover images
+- **Comments** on posts, stored as Kairos datoms
+- **User accounts** with email and display name
+- **Admin panel** showing database statistics and recent transactions
+- **Transaction history** page showing the full audit trail
+- **User guide** - 12 chapters of documentation rendered from Org-mode
+- **Dark mode** toggle with CSS custom properties
+- **Responsive layout** that works on mobile and desktop
+
+* Prerequisites
+
+- [[http://www.sbcl.org/][SBCL]] (recommended) or another modern Common Lisp implementation
+- [[https://www.quicklisp.org/][Quicklisp]] for dependency management
+- [[https://common-lisp.net/project/asdf/][ASDF]] 3+
+
+* Quick Start
+
+From the Kairos repository root:
+
+#+begin_src bash
+sbcl --non-interactive --load demo/kairos-cms/start.lisp
+#+end_src
+
+This will:
+
+1. Load the Kairos database and Kairos CMS systems via Quicklisp
+2. Start a Clack/Hunchentoot web server on port 5050
+3. Seed the in-memory database with sample content (posts, users, comments)
+
+Open [[http://localhost:5050][http://localhost:5050]] in your browser.
+
+* Pages
+
+| Path           | Description                                      |
+|----------------+--------------------------------------------------|
+| =/=              | Home page with recent posts                      |
+| =/posts=         | All posts listing                                |
+| =/posts/<slug>=  | Single post with comments                        |
+| =/users=         | User listing                                     |
+| =/admin=         | Admin panel with database statistics             |
+| =/history=       | Transaction history (audit trail)                |
+| =/guide=         | User guide index                                 |
+| =/guide/<slug>=  | Individual guide chapter                         |
+| =/about=         | About page                                       |
+
+* The User Guide
+
+The CMS includes a built-in user guide with 12 chapters covering every
+aspect of the Kairos database. The guide is written in [[https://orgmode.org/][Org-mode]] and
+converted to HTML at request time by a custom Org-to-HTML converter
+(=src/org-html.lisp=).
+
+| Chapter                  | Topic                                             |
+|--------------------------+---------------------------------------------------|
+| 01-getting-started       | Installation, connecting, first transactions      |
+| 02-data-model            | Datoms, entities, attributes, EAV structure       |
+| 03-schema                | Attribute definition, types, cardinality, unique  |
+| 04-transactions          | Transact, with-transaction, ACID guarantees       |
+| 05-queries               | Datalog queries, patterns, rules, joins           |
+| 06-indexes               | EAVT, AEVT, AVET, VAET indexes and B-trees        |
+| 07-time-travel           | As-of, since, history queries, basis views        |
+| 08-storage               | Block store, WAL, compaction, backup, cache       |
+| 09-wire-protocol         | Client/server wire protocol for remote access     |
+| 10-migrations            | Schema migration: add, remove, rename, backfill   |
+| 11-binary-storage        | Blob storage for binary data (images, files)      |
+| 12-api-reference         | Complete API reference for all exported symbols   |
+
+The guide source files live in the =guide/= directory. Each chapter has
+prev/next navigation links at the bottom so you can read them
+sequentially without returning to the index.
+
+* Architecture
+
+The CMS is structured as a standard ASDF system:
+
+#+begin_src
+demo/kairos-cms/
+  kairos-cms.asd        ASDF system definition
+  start.lisp            Startup script (loads, seeds, serves)
+  guide/                Org-mode user guide source files (12 chapters)
+  src/
+    packages.lisp       Package definitions
+    org-html.lisp       Custom Org-mode to HTML converter
+    schema.lisp         CMS schema (post, user, comment attributes)
+    db.lisp             Database initialization and seeding
+    blob-store.lisp     Binary blob storage for cover images
+    models.lisp         Domain model helpers
+    routes.lisp         HTTP routes, HTML rendering, CSS, layout
+    app.lisp            Application entry point
+    server.lisp         Server lifecycle (start/stop)
+  static/               Static assets (currently empty; CSS is inline)
+  templates/            Template directory (currently empty; HTML is inline)
+#+end_src
+
+The CSS is embedded in =src/routes.lisp= and served via a CSS route.
+The HTML is generated with [[https://edicl.github.io/cl-who/][cl-who]] and does not use external template
+files.
+
+* Running With a Persistent Database
+
+By default the demo uses an in-memory database that is lost on restart.
+To use a persistent (file-backed) database, modify =start.lisp=:
+
+#+begin_src lisp
+(kairos-cms:start-server :port 5050 :seed t :data-dir "/tmp/kairos-cms")
+#+end_src
+
+This will create a WAL file and block store in the specified directory.
+Data will persist across restarts.
+
+* Development
+
+To reload the CMS after making code changes, from the REPL:
+
+#+begin_src lisp
+(ql:quickload :kairos-cms)
+(kairos-cms:stop-server)
+(kairos-cms:start-server :port 5050 :seed t :memory t)
+#+end_src
+
+To clear compiled fasls for a clean rebuild:
+
+#+begin_src bash
+find . -name "*.fasl" -delete
+rm -rf ~/.cache/common-lisp/sbcl*/path/to/kairos
+#+end_src
+
+* License
+
+Kairos CMS is licensed under AGPL-3.0-or-later, same as the Kairos
+database itself.

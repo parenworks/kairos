@@ -103,11 +103,11 @@
     (is-false (value-conforms-p attr -1))))
 
 (test value-conforms-p-card-many
-  "A :card-many attribute requires a sequence of conforming values."
+  "A :card-many attribute accepts scalars or sequences of conforming values."
   (let ((attr (make-instance 'attribute :name :tags :type +type-string+ :cardinality +card-many+)))
     (is-true (value-conforms-p attr '("a" "b" "c")))
     (is-true (value-conforms-p attr #("a" "b")))
-    (is-false (value-conforms-p attr "single-string"))
+    (is-true (value-conforms-p attr "single-string"))
     (is-false (value-conforms-p attr '(1 2 3)))))
 
 ;; ── Coercion ──
