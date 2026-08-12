@@ -49,6 +49,16 @@ Or via ASDF:
         #:kairos/schema)
   (:documentation "Unit tests for schema migration."))
 
+(defpackage #:kairos/tests/blob
+  (:use #:cl #:fiveam
+        #:kairos/blob
+        #:kairos/datom
+        #:kairos/transactor
+        #:kairos/schema
+        #:kairos/storage/block
+        #:kairos/peer)
+  (:documentation "Unit tests for blob storage."))
+
 (defpackage #:kairos/tests/schema
   (:use #:cl #:fiveam #:kairos/schema #:kairos/conditions)
   (:documentation "Unit tests for the schema model."))

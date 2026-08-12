@@ -90,7 +90,8 @@ kairos/
 │   ├── conditions.lisp Error conditions and restarts
 │   ├── datom.lisp      EAV tuple model and encoding
 │   ├── schema.lisp     Attribute and schema definitions
-│   ├── cache.lisp      LRU segment cache
+│   ├── cache.lisp      LRU segment cache (thread-safe)
+│   ├── compact.lisp    Compact datom representation (GC tuning)
 │   ├── api.lisp        Public API (re-exports)
 │   ├── storage/
 │   │   ├── block.lisp      Content-addressed block store
@@ -102,14 +103,18 @@ kairos/
 │   │   ├── aevt.lisp       AEVT index
 │   │   ├── avet.lisp       AVET index
 │   │   └── vaet.lisp       VAET index
-│   ├── transactor.lisp Single-writer transaction engine
-│   ├── peer.lisp       In-process reader with cache
+│   ├── transactor.lisp Single-writer transaction engine + leases
+│   ├── peer.lisp       In-process reader with cache + blob fetch
+│   ├── blob.lisp       Content-addressed binary file storage
+│   ├── wire.lisp       TCP wire protocol (iolib + cl-conspack)
+│   ├── backup.lisp     Backup and restore utilities
+│   ├── migration.lisp  Schema migration tooling
 │   └── query/
 │       ├── parser.lisp     Datalog query parser
 │       ├── rules.lisp      Rule storage and expansion
 │       ├── compiler.lisp   Datalog to join plan
 │       ├── planner.lisp    Join ordering and cost estimation
-│       └── executor.lisp   Plan execution
+│       └── executor.lisp   Plan execution (streaming + aggregates)
 ├── tools/
 │   └── api-doc.lisp    API documentation generator
 └── docs/
@@ -137,13 +142,13 @@ the generated reference, so the gap is always visible.
 
 - SBCL (recommended) or another modern CL implementation
 - ASDF 3+
-- bordeaux-threads, ironclad, cl-ppcre, serapeum, fset, usocket,
-  cl-conspack
+- bordeaux-threads, ironclad, cl-ppcre, iolib, cl-conspack, babel,
+  ieee-floats, cl-fad, sb-posix
 
 * Status
 
-Kairos is in the early design and scaffolding stage.  See =TODO.org=
-for the current task list and progress.
+Kairos is feature-complete through Phase 8 with 611 passing tests.
+See =TODO.org= for the full task list and progress.
 
 * License
 

@@ -127,7 +127,7 @@ the in-memory struct and a compact octet vector for storage."))
 The schema is itself data: each attribute is a CLOS metaobject
 describing its value type, cardinality, uniqueness, indexing, and
 whether history is retained.  Schemas are mutable within a transactor
-session but immutable once committed - a committed schema becomes part
+session but immutable once committed — a committed schema becomes part
 of the database's history and can be queried as-of any transaction.
 
 Attribute types are keyword constants (+TYPE-STRING+, +TYPE-REF+,
@@ -222,6 +222,32 @@ then replays the WAL to rebuild indexes."))
 Migrations allow evolving the database schema over time: adding,
 removing, renaming attributes, and backfilling data."))
 
+(defpackage #:kairos/blob
+  (:use #:cl)
+  (:export #:blob-ref
+           #:blob-ref-block-id
+           #:blob-ref-size
+           #:blob-ref-mime-type
+           #:blob-ref-hex
+           #:store-blob
+           #:retrieve-blob
+           #:retrieve-blob-verified
+           #:retrieve-blob-via-peer
+           #:blob-ref-from-hex
+           #:blob-exists-p
+           #:delete-blob
+           #:store-blob-and-transact
+           #:make-blob-attribute
+           #:+blob-hash-type+)
+  (:documentation
+   "Binary large object (blob) storage via content-addressed blocks.
+
+Provides a pattern for storing binary files (images, audio, video) in
+Kairos: blobs are stored in the block store (content-addressed by
+SHA-256), and their hex hash is stored as a datom value.  This keeps
+large binary data out of the in-memory indexes while maintaining
+referential integrity and on-demand retrieval through the peer cache."))
+
 (defpackage #:kairos/cache
   (:use #:cl)
   (:export #:cache
@@ -250,6 +276,7 @@ are tracked so that cache sizing can be tuned empirically."))
            #:block-id
            #:block-data
            #:make-block-id
+           #:make-block-id%
            #:block-id-hash
            #:block-id-string
            #:block-id=
@@ -368,7 +395,7 @@ system to flush pending writes to disk."))
 
 The persistent B-tree is the index structure that organizes segments
 into a searchable tree.  Each insert produces a new root, leaving the
-previous tree intact - this is what enables as-of queries without
+previous tree intact — this is what enables as-of queries without
 copying data.
 
 PBTREE-INSERT returns a new BTREE sharing structure with the old one
@@ -425,7 +452,7 @@ form (?e :attribute ?v)."))
    "AVET index: datoms sorted by Attribute, Value, Entity, Tx.
 
 The AVET index supports 'which entities have this value for this
-attribute' queries - the lookup pattern for unique attributes and
+attribute' queries — the lookup pattern for unique attributes and
 reverse references.  AVET-LOOKUP-VALUE returns all entities whose
 given attribute equals a specific value."))
 
@@ -694,7 +721,7 @@ evaluation."))
   (:documentation
    "Query compiler: Datalog to join plan.
 
-COMPILE-QUERY takes a parsed QUERY and produces a QUERY-PLAN - a tree
+COMPILE-QUERY takes a parsed QUERY and produces a QUERY-PLAN — a tree
 of operations (scans, joins, filters, projections, aggregates) that
 the executor can evaluate.  Each scan operation is annotated with the
 index (EAVT, AEVT, AVET, VAET) that serves it most cheaply.
@@ -897,7 +924,7 @@ executed many times with different inputs."))
            #:datom-tx
            #:defrule)
   (:documentation
-   "Kairos - an immutable, time-traveling EAV database with Datalog.
+   "Kairos — an immutable, time-traveling EAV database with Datalog.
 
 KAIROS is the public package.  It re-exports the user-facing API from
 KAIROS/API.  Application code should use only the KAIROS package;

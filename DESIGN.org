@@ -15,7 +15,7 @@ The goal is a database that:
 - Treats all data as immutable EAV tuples (entity, attribute, value).
 - Supports time travel: any past state can be queried without copying.
 - Uses Datalog as its query language, not SQL.
-- Is written entirely in Common Lisp - no foreign database dependency.
+- Is written entirely in Common Lisp — no foreign database dependency.
 - Leverages CL's interactive development for schema evolution and
   debugging.
 
@@ -35,7 +35,7 @@ FROM datoms e
 WHERE e.attribute = 'person/email';
 #+end_src
 
-Joins get ugly fast - "find people who work at a company in London":
+Joins get ugly fast — "find people who work at a company in London":
 
 #+begin_src sql
 SELECT p.entity, p.value
@@ -55,7 +55,7 @@ WHERE p.attribute = 'person/employer'
            (:company/city "London")))
 #+end_src
 
-This is not just shorter - it is the natural shape of the data.  EAV
+This is not just shorter — it is the natural shape of the data.  EAV
 is a graph of triples; Datalog is logic programming over relations;
 they were made for each other.
 
@@ -92,7 +92,7 @@ database dependency.
   redefine classes while keeping state, inspect live indexes in the
   REPL.
 - *Conditions/restarts* :: transaction conflict resolution can expose
-  restarts to the application - a uniquely CL-shaped feature.
+  restarts to the application — a uniquely CL-shaped feature.
 - *Performance* :: SBCL with type declarations and
   =(optimize (speed 3) (safety 0))= is competitive with JVM for tight
   loops on datoms.
@@ -106,8 +106,9 @@ database dependency.
 - *Concurrency* :: =bordeaux-threads= is fine but we'll be
   hand-rolling lock-free structures, STM-like coordination, and a
   transactor lease protocol.  No Clojure-style pervasive STM in CL.
-- *Distribution* :: no canonical RPC framework in CL.  We'll roll our
-  own wire protocol or use Clack/Hunchentoot with a binary payload.
+- *Distribution* :: no canonical RPC framework in CL.  We roll our
+  own wire protocol using iolib for TCP and cl-conspack for binary
+  serialization.
 - *Tooling* :: no CL equivalent of Java's monitoring (JMX, flight
   recorder).  Observability must be built from scratch.
 
@@ -122,7 +123,8 @@ kairos (public API)
     ├── kairos/datom          EAV tuple model + encoding
     ├── kairos/schema         attribute & schema definitions (CLOS)
     ├── kairos/conditions     error conditions + restarts
-    ├── kairos/cache          LRU segment cache
+    ├── kairos/cache          LRU segment cache (thread-safe)
+    ├── kairos/compact        compact datom representation (GC tuning)
     ├── kairos/storage/
     │   ├── block             content-addressed block store
     │   ├── segment           immutable index segments
@@ -133,14 +135,18 @@ kairos (public API)
     │   ├── aevt              Attribute, Entity, Value, Tx
     │   ├── avet              Attribute, Value, Entity, Tx
     │   └── vaet              Value, Attribute, Entity, Tx (reverse)
-    ├── kairos/transactor     single-writer transaction engine
-    ├── kairos/peer           in-process reader with cache
+    ├── kairos/transactor     single-writer transaction engine + leases
+    ├── kairos/peer           in-process reader with cache + blob fetch
+    ├── kairos/blob           content-addressed binary file storage
+    ├── kairos/wire           TCP wire protocol (iolib + cl-conspack)
+    ├── kairos/backup         backup and restore utilities
+    ├── kairos/migration      schema migration tooling
     └── kairos/query/
         ├── parser            Datalog query parser
         ├── rules             rule storage and expansion
         ├── compiler          Datalog → join plan
         ├── planner           join ordering + cost estimation
-        └── executor          plan execution against a database
+        └── executor          plan execution (streaming + aggregates)
 #+end_src
 
 ** Datom model
@@ -169,7 +175,7 @@ describing:
 - History retention (whether past values are kept)
 
 Schemas are mutable within a transactor session but immutable once
-committed - a committed schema becomes part of the database's history
+committed — a committed schema becomes part of the database's history
 and can be queried as-of any transaction.
 
 ** Storage layer
@@ -214,7 +220,7 @@ each transaction into the indexes, and then begins appending.
 *** Persistent B-trees
 
 The persistent B-tree organizes segments into a searchable tree.
-Each insert produces a new root, leaving the previous tree intact -
+Each insert produces a new root, leaving the previous tree intact —
 this is what enables as-of queries without copying data.
 
 ** Indexes
@@ -294,8 +300,8 @@ detected and evaluated with semi-naive evaluation.
 
 * Time travel
 
-Because data is never mutated - only asserted or retracted in
-transactions - every past state of the database is recoverable.
+Because data is never mutated — only asserted or retracted in
+transactions — every past state of the database is recoverable.
 
 - =DB-AS-OF tx-id= :: view pinned to a past transaction.
 - =DB-SINCE tx-id= :: view containing only changes after a transaction.
@@ -307,13 +313,15 @@ are visible based on transaction ids.
 
 * Dependencies
 
-- =bordeaux-threads= :: portable threading.
+- =bordeaux-threads= :: portable threading (locks for transactor and cache).
 - =ironclad= :: SHA-256 hashing for content-addressed blocks.
-- =cl-ppcre= :: regular expressions (used in parser and utilities).
-- =serapeum= :: utility library (ordered sets, function utilities).
-- =fset= :: persistent functional data structures.
-- =usocket= :: socket interface (for future wire protocol).
-- =cl-conspack= :: binary serialization for segments and blocks.
+- =cl-ppcre= :: regular expressions (used in query predicates: re-match, like).
+- =iolib= :: TCP socket interface for the wire protocol.
+- =cl-conspack= :: binary serialization for wire protocol messages.
+- =babel= :: UTF-8 string encoding/decoding for datom values.
+- =ieee-floats= :: IEEE 754 float encoding for datom binary format.
+- =cl-fad= :: filesystem walk for file block store enumeration.
+- =sb-posix= :: fsync for WAL durability (SBCL-specific).
 
 * License
 

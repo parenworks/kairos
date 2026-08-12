@@ -15,8 +15,6 @@
   :depends-on (#:bordeaux-threads
                #:ironclad
                #:cl-ppcre
-               #:serapeum
-               #:fset
                #:iolib
                #:cl-conspack
                #:babel
@@ -60,7 +58,8 @@
      (:file "api"          :depends-on ("peer" "query" "transactor"))
      (:file "wire"         :depends-on ("api" "transactor" "query"))
      (:file "backup"       :depends-on ("transactor" "storage" "schema"))
-     (:file "migration"    :depends-on ("transactor" "schema" "datom"))))))
+     (:file "migration"    :depends-on ("transactor" "schema" "datom"))
+     (:file "blob"         :depends-on ("storage" "transactor" "peer" "schema"))))))
 
 (asdf:defsystem #:kairos/tests
   :description "Test suite for Kairos"
@@ -83,6 +82,7 @@
      (:file "wire"      :depends-on ("packages"))
      (:file "backup"    :depends-on ("packages"))
      (:file "migration" :depends-on ("packages"))
+     (:file "blob"      :depends-on ("packages"))
      (:file "e2e"       :depends-on ("packages"))))))
 
 (asdf:defsystem #:kairos/tools/api-doc
