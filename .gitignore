@@ -1,0 +1,10 @@
+*.fasl
+*.fas
+*.lib
+*.tmp
+*~
+.#*
+\#*#
+.__fasl-cache/
+test-*.log
+*.log

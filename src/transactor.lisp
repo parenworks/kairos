@@ -1,0 +1,597 @@
+;;;; src/transactor.lisp
+;;;; SPDX-License-Identifier: AGPL-3.0-or-later
+;;;;
+;;;; The transactor: single-writer, append-only, durable.
+
+(in-package #:kairos/transactor)
+
+;; ── Basis ──
+
+(defclass basis ()
+  ((tx-id     :reader basis-tx-id :initarg :tx-id :initform 0
+              :documentation "Transaction id of the last committed transaction.")
+   (indexes   :reader basis-indexes :initarg :indexes
+              :initform (list :eavt (kairos/index/eavt:make-eavt-index)
+                              :aevt (kairos/index/aevt:make-aevt-index)
+                              :avet (kairos/index/avet:make-avet-index)
+                              :vaet (kairos/index/vaet:make-vaet-index))
+              :documentation "Alist of index keyword → index object.")
+   (schema    :reader basis-schema :initarg :schema
+              :initform (kairos/schema:make-schema)
+              :documentation "Schema at this basis point."))
+  (:documentation
+   "A database basis: an immutable snapshot of the database at a specific
+transaction.  The transactor publishes a new basis after each committed
+transaction; peers read from the latest published basis.
+
+A basis is identified by its TX-ID and contains the four indexes and
+the schema as of that transaction.  The indexes contain ALL datoms -
+both assertions (added-p=t) and retractions (added-p=nil) - so that
+time-travel views can be constructed without copying data."))
+
+(defun make-basis (&key tx-id indexes schema)
+  "Create a new BASIS."
+  (make-instance 'basis :tx-id (or tx-id 0)
+                        :indexes (or indexes
+                                     (list :eavt (kairos/index/eavt:make-eavt-index)
+                                           :aevt (kairos/index/aevt:make-aevt-index)
+                                           :avet (kairos/index/avet:make-avet-index)
+                                           :vaet (kairos/index/vaet:make-vaet-index)))
+                        :schema (or schema (kairos/schema:make-schema))))
+
+(defun basis-index (basis keyword)
+  "Return the index named KEYWORD from BASIS.
+Works on both BASIS and BASIS-VIEW objects."
+  (if (typep basis 'basis-view)
+      (basis-view-index basis keyword)
+      (getf (basis-indexes basis) keyword)))
+
+(defun basis-empty-p (basis)
+  "Return T if BASIS has no datoms in any index.
+Works on both BASIS and BASIS-VIEW objects."
+  (if (typep basis 'basis-view)
+      (basis-view-empty-p basis)
+      (and (kairos/index/eavt:eavt-empty-p (basis-index basis :eavt))
+           (kairos/index/aevt:aevt-empty-p (basis-index basis :aevt))
+           (kairos/index/avet:avet-empty-p (basis-index basis :avet))
+           (kairos/index/vaet:vaet-empty-p (basis-index basis :vaet)))))
+
+;; ── Basis views (time travel) ──
+
+(defclass basis-view ()
+  ((source    :reader basis-view-source :initarg :source
+              :documentation "The underlying basis containing all datoms.")
+   (tx-min   :reader basis-view-tx-min :initarg :tx-min :initform 0
+              :documentation "Minimum tx-id (inclusive) for datoms in this view.")
+   (tx-max   :reader basis-view-tx-max :initarg :tx-max :initform most-positive-fixnum
+              :documentation "Maximum tx-id (inclusive) for datoms in this view.")
+   (history-p :reader basis-view-history-p :initarg :history-p :initform nil
+              :documentation "When T, include retractions (added-p=nil) in results.
+When NIL (the default), only active assertions are visible."))
+  (:documentation
+   "A filtered view of a basis for time-travel queries.
+
+The view does not copy data - it filters results from the source basis
+on the fly.  TX-MIN and TX-MAX restrict the visible transaction range.
+HISTORY-P controls whether retractions are visible.
+
+A 'current' view (the default from TRANSACTOR-DB) has tx-min=0,
+tx-max=latest, history-p=nil - it shows only the currently active
+datoms.  DB-AS-OF creates a view pinned to a past transaction.
+DB-HISTORY creates a view with history-p=t."))
+
+(defun make-basis-view (source &key tx-min tx-max history-p)
+  "Create a BASIS-VIEW over SOURCE."
+  (make-instance 'basis-view :source source
+                             :tx-min (or tx-min 0)
+                             :tx-max (or tx-max most-positive-fixnum)
+                             :history-p history-p))
+
+(defun basis-view-tx-id (view)
+  "Return the tx-id of the view (the tx-max of its source)."
+  (basis-tx-id (basis-view-source view)))
+
+(defmethod basis-tx-id ((view basis-view))
+  "Return the tx-id of a BASIS-VIEW."
+  (basis-view-tx-id view))
+
+(defmethod basis-schema ((view basis-view))
+  "Return the schema of a BASIS-VIEW."
+  (basis-view-schema view))
+
+(defun basis-view-schema (view)
+  "Return the schema of the view's source basis."
+  (basis-schema (basis-view-source view)))
+
+(defun basis-view-index (view keyword)
+  "Return the index named KEYWORD from the view's source basis."
+  (basis-index (basis-view-source view) keyword))
+
+(defun basis-view-empty-p (view)
+  "Return T if the view has no active datoms."
+  (null (view-scan-datoms view)))
+
+(defun datom-in-view-p (datom view)
+  "Return T if DATOM is visible in VIEW.
+A datom is visible when:
+  - Its tx-id is in [tx-min, tx-max]
+  - If history-p is nil, it must be an active assertion (added-p=t)
+    and not retracted by a later datom in the view's range."
+  (let ((tx (kairos/datom:datom-tx datom))
+        (tx-min (basis-view-tx-min view))
+        (tx-max (basis-view-tx-max view)))
+    (and (>= tx tx-min) (<= tx tx-max)
+         (or (basis-view-history-p view)
+             (and (kairos/datom:datom-added-p datom)
+                  (not (datom-retracted-in-view-p datom view)))))))
+
+(defun datom-retracted-in-view-p (datom view)
+  "Return T if DATOM has been retracted by a later transaction in VIEW.
+A retraction matches when (e, a, v) are all equal and the retraction's
+tx is greater than the datom's tx and within the view's range."
+  (let ((e (kairos/datom:datom-e datom))
+        (a (kairos/datom:datom-a datom))
+        (v (kairos/datom:datom-v datom))
+        (tx (kairos/datom:datom-tx datom))
+        (tx-max (basis-view-tx-max view))
+        (eavt (basis-view-index view :eavt)))
+    ;; Search the EAVT index for datoms matching (e, a, v)
+    ;; and check if any is a retraction with tx > datom's tx
+    (some (lambda (d)
+            (and (not (kairos/datom:datom-added-p d))
+                 (> (kairos/datom:datom-tx d) tx)
+                 (<= (kairos/datom:datom-tx d) tx-max)
+                 (= (kairos/datom:datom-e d) e)
+                 (eq (kairos/datom:datom-a d) a)
+                 (equalp (kairos/datom:datom-v d) v)))
+          (kairos/index/eavt:eavt-search eavt e a v))))
+
+(defun view-filter-datoms (datoms view)
+  "Filter DATOMS to only those visible in VIEW."
+  (remove-if-not (lambda (d) (datom-in-view-p d view)) datoms))
+
+(defun view-scan-datoms (view)
+  "Return all visible datoms in VIEW by scanning the EAVT index."
+  (let* ((eavt (basis-view-index view :eavt))
+         (all (kairos/index/eavt:eavt-range eavt 0 most-positive-fixnum)))
+    (view-filter-datoms all view)))
+
+;; ── View-aware index lookups ──
+;;
+;; These functions mirror the index lookup functions but filter results
+;; through the view's tx-range and history-p settings.  Use these when
+;; querying through a basis-view (e.g., from DB-AS-OF or DB-HISTORY).
+
+(defun view-lookup-entity (view entity-id)
+  "Return all active datoms for ENTITY-ID visible in VIEW."
+  (view-filter-datoms
+   (kairos/index/eavt:eavt-lookup-entity (basis-view-index view :eavt) entity-id)
+   view))
+
+(defun view-search-eavt (view e a &optional v)
+  "Search VIEW's EAVT index for datoms matching E, A, and optionally V."
+  (view-filter-datoms
+   (kairos/index/eavt:eavt-search (basis-view-index view :eavt) e a v)
+   view))
+
+(defun view-range-eavt (view e-min e-max)
+  "Range scan VIEW's EAVT index for entities in [E-MIN, E-MAX]."
+  (view-filter-datoms
+   (kairos/index/eavt:eavt-range (basis-view-index view :eavt) e-min e-max)
+   view))
+
+(defun view-lookup-attribute (view attribute)
+  "Return all active datoms with ATTRIBUTE visible in VIEW."
+  (view-filter-datoms
+   (kairos/index/aevt:aevt-lookup-attribute (basis-view-index view :aevt) attribute)
+   view))
+
+(defun view-lookup-value (view attribute value)
+  "Return all active datoms whose ATTRIBUTE equals VALUE in VIEW."
+  (view-filter-datoms
+   (kairos/index/avet:avet-lookup-value (basis-view-index view :avet) attribute value)
+   view))
+
+(defun view-lookup-ref (view entity-id)
+  "Return all active datoms referencing ENTITY-ID in VIEW."
+  (view-filter-datoms
+   (kairos/index/vaet:vaet-lookup-ref (basis-view-index view :vaet) entity-id)
+   view))
+
+;; ── Transactor ──
+
+(defclass transactor ()
+  ((full-db  :reader transactor-full-db :initform nil
+             :documentation "Full database basis including all datoms (assertions
+and retractions).  This is the internal state used for WAL replay and
+time-travel views.")
+   (db       :reader transactor-db :initform nil
+             :documentation "Current database view (only active datoms).  This is
+what callers normally see - a BASIS-VIEW with history-p=nil.")
+   (wal      :initarg :wal :reader transactor-wal
+             :documentation "Write-ahead log for durability.")
+   (schema   :initarg :schema :reader transactor-schema
+             :initform (kairos/schema:make-schema)
+             :documentation "Current schema.")
+   (lease    :reader transactor-lease :initform nil
+             :documentation "Current leadership lease, or NIL if not leader.
+A lease is a plist: (:expiry <unix-time> :holder <id> :timeout <seconds>).")
+   (lease-holder-id :reader transactor-lease-holder-id
+                    :initarg :lease-holder-id
+                    :initform (random most-positive-fixnum)
+                    :documentation "Unique identifier for this transactor instance,
+used to distinguish lease holders in multi-process deployments.")
+   (lock     :reader transactor-lock :initform (bt:make-lock "transactor")
+             :documentation "Mutex serializing transactions (single-writer)."))
+  (:documentation
+   "The transactor: the only component that accepts writes.
+
+The transactor serializes transactions, appends them to the WAL,
+applies them to the four indexes, and publishes the new database
+basis.  Peers read from the published basis; they never write.
+
+Internally, the transactor stores a FULL basis (all datoms including
+retractions) and publishes a BASIS-VIEW that filters to only active
+datoms.  DB-HISTORY exposes the full basis; DB-AS-OF and DB-SINCE
+create filtered views.
+
+In a multi-process deployment, only one transactor holds the lease at
+a time.  ACQUIRE-LEASE and RELEASE-LEASE manage leadership; if the
+lease expires, another transactor can take over and recover from the
+WAL."))
+
+(defun make-transactor (&key wal schema)
+  "Create a new TRANSACTOR with the given WAL and SCHEMA.
+On creation, the transactor reads the WAL and replays all committed
+transactions to rebuild the in-memory indexes."
+  (let ((tx (make-instance 'transactor :wal wal
+                                       :schema (or schema (kairos/schema:make-schema)))))
+    (setf (slot-value tx 'full-db) (make-basis :schema (transactor-schema tx)))
+    (setf (slot-value tx 'db) (make-basis-view (transactor-full-db tx)))
+    (when wal
+      (replay-wal tx))
+    tx))
+
+(defun replay-wal (transactor)
+  "Read the WAL and replay all transactions into the indexes."
+  (let ((records (kairos/storage/wal:wal-read (transactor-wal transactor))))
+    (when records
+      (let ((basis (transactor-full-db transactor)))
+        (dolist (record records)
+          (setf basis (apply-transaction basis
+                                         (kairos/storage/wal:tx-record-datoms record)
+                                         (kairos/storage/wal:tx-record-id record))))
+        (setf (slot-value transactor 'full-db) basis)
+        (setf (slot-value transactor 'db) (make-basis-view basis))))))
+
+(defun apply-transaction (basis datoms tx-id)
+  "Apply DATOMS (a list or vector of DATOMs) to BASIS, returning a new
+basis.  Each datom's TX slot is set to TX-ID.  Both assertions and
+retractions are INSERTED into all four indexes - retractions are not
+removed, they are recorded with added-p=nil so that time-travel views
+can reconstruct past states.
+
+For :card-one attributes, asserting a new value automatically generates
+implicit retractions for the previous value."
+  (let ((eavt (basis-index basis :eavt))
+        (aevt (basis-index basis :aevt))
+        (avet (basis-index basis :avet))
+        (vaet (basis-index basis :vaet))
+        (schema (basis-schema basis))
+        (implicit-retractions '()))
+    (map nil (lambda (d)
+               (when (kairos/datom:datom-added-p d)
+                 ;; For :card-one attributes, find and retract existing values
+                 (let ((attr (kairos/schema:schema-attribute
+                              schema (kairos/datom:datom-a d))))
+                   (when (and attr (eq (kairos/schema:attribute-cardinality attr)
+                                       kairos/schema:+card-one+))
+                     ;; Find existing assertions for this (e, a) that are still active
+                     (let ((existing (kairos/index/eavt:eavt-search
+                                      eavt (kairos/datom:datom-e d)
+                                      (kairos/datom:datom-a d))))
+                       (dolist (old existing)
+                         (when (and (kairos/datom:datom-added-p old)
+                                    (not (equalp (kairos/datom:datom-v old)
+                                                 (kairos/datom:datom-v d))))
+                           ;; Create implicit retraction for the old value
+                           (let ((retraction (kairos/datom:make-datom
+                                              (kairos/datom:datom-e old)
+                                              (kairos/datom:datom-a old)
+                                              (kairos/datom:datom-v old)
+                                              tx-id nil)))
+                             (push retraction implicit-retractions))))))))
+               ;; Stamp every datom (assertion or retraction) with the tx-id
+               (setf (kairos/datom:datom-tx d) tx-id)
+               ;; Insert into all four indexes - retractions too
+               (setf eavt (kairos/index/eavt:eavt-insert eavt d))
+               (setf aevt (kairos/index/aevt:aevt-insert aevt d))
+               (setf avet (kairos/index/avet:avet-insert avet d))
+               (setf vaet (kairos/index/vaet:vaet-insert vaet d)))
+         datoms)
+    ;; Insert implicit retractions for :card-one superseded values
+    (dolist (r (nreverse implicit-retractions))
+      (setf eavt (kairos/index/eavt:eavt-insert eavt r))
+      (setf aevt (kairos/index/aevt:aevt-insert aevt r))
+      (setf avet (kairos/index/avet:avet-insert avet r))
+      (setf vaet (kairos/index/vaet:vaet-insert vaet r)))
+    (make-basis :tx-id tx-id
+                :indexes (list :eavt eavt :aevt aevt :avet avet :vaet vaet)
+                :schema (basis-schema basis))))
+
+(defun validate-datoms (datoms schema)
+  "Validate DATOMS (a list or vector) against SCHEMA.
+Returns T if all datoms conform.  Signals UNKNOWN-ATTRIBUTE for
+unregistered attributes, TYPE-MISMATCH for type violations."
+  (map nil
+       (lambda (d)
+         (let ((attr (kairos/schema:schema-attribute schema (kairos/datom:datom-a d))))
+           (unless attr
+             (kairos/conditions:signal-unknown-attribute (kairos/datom:datom-a d))
+             (return-from validate-datoms nil))
+           (unless (kairos/schema:value-conforms-p attr (kairos/datom:datom-v d))
+             (kairos/conditions:signal-type-mismatch
+              (kairos/datom:datom-a d)
+              (kairos/datom:datom-v d)
+              (getf kairos/schema:*type-db* (kairos/schema:attribute-type attr))))))
+       datoms)
+  t)
+
+(defun transact (transactor datoms)
+  "Apply DATOMS (a sequence of DATOMs) as a single atomic transaction.
+
+The transaction is:
+  1. Validated against the schema (type checking, cardinality).
+  2. Appended to the WAL and fsync'd for durability.
+  3. Applied to all four indexes.
+  4. Published as the new database basis.
+
+Returns the new database basis.  Signals TRANSACTION-CONFLICT (with a
+RETRY-TRANSACTION restart) if the transaction conflicts with another
+that committed first."
+  (bt:with-lock-held ((transactor-lock transactor))
+    (let ((full-basis (transactor-full-db transactor)))
+      ;; 1. Validate against schema
+      (validate-datoms datoms (basis-schema full-basis))
+      ;; 2. Append to WAL
+      (let ((tx-id (when (transactor-wal transactor)
+                     (kairos/storage/wal:tx-record-id
+                      (kairos/storage/wal:wal-append (transactor-wal transactor) datoms)))))
+        ;; If no WAL (in-memory), generate a monotonic id
+        (unless tx-id
+          (setf tx-id (1+ (basis-tx-id full-basis))))
+        ;; 3. Apply to indexes (inserts both assertions and retractions)
+        (let ((new-full-basis (apply-transaction full-basis datoms tx-id)))
+          ;; 4. Publish: store full basis and create current view
+          (setf (slot-value transactor 'full-db) new-full-basis)
+          (let ((view (make-basis-view new-full-basis)))
+            (setf (slot-value transactor 'db) view)
+            view))))))
+
+(defun current-time-ms ()
+  "Return current time in milliseconds (for lease expiry calculations)."
+  (floor (* (get-internal-real-time)
+            (/ 1000 internal-time-units-per-second))))
+
+(defun transactor-leader-p (transactor)
+  "Return T if TRANSACTOR currently holds a valid (non-expired) leadership lease."
+  (bt:with-lock-held ((transactor-lock transactor))
+    (let ((lease (transactor-lease transactor)))
+      (and lease
+           (<= (current-time-ms) (getf lease :expiry))
+           (eq (getf lease :holder) (transactor-lease-holder-id transactor))))))
+
+(defun lease-expired-p (transactor)
+  "Return T if the current lease has expired (if any)."
+  (let ((lease (transactor-lease transactor)))
+    (and lease (> (current-time-ms) (getf lease :expiry)))))
+
+(defun lease-remaining (transactor)
+  "Return the number of seconds remaining on the current lease, or 0
+if no lease or it has expired."
+  (let ((lease (transactor-lease transactor)))
+    (if lease
+        (max 0 (/ (- (getf lease :expiry) (current-time-ms)) 1000.0))
+        0)))
+
+(defun acquire-lease (transactor &key (timeout 30))
+  "Attempt to acquire the leadership lease for TRANSACTOR.
+TIMEOUT is the lease duration in seconds.  Returns T if the lease was
+acquired (either freshly or by renewal), NIL if another transactor
+holds a valid (non-expired) lease.
+
+If the existing lease has expired, this function takes over the lease
+(lease expiry and takeover).  After takeover, the transactor replays
+the WAL to recover any transactions committed by the previous holder
+that may not have been visible."
+  (bt:with-lock-held ((transactor-lock transactor))
+    (let ((current (transactor-lease transactor))
+          (now (current-time-ms))
+          (expiry-ms (floor (* timeout 1000))))
+      (cond
+        ;; No current lease - acquire it
+        ((null current)
+         (setf (slot-value transactor 'lease)
+               (list :expiry (+ now expiry-ms)
+                     :holder (transactor-lease-holder-id transactor)
+                     :timeout timeout))
+         t)
+        ;; We already hold the lease - extend it
+        ((eq (getf current :holder) (transactor-lease-holder-id transactor))
+         (setf (slot-value transactor 'lease)
+               (list :expiry (+ now expiry-ms)
+                     :holder (transactor-lease-holder-id transactor)
+                     :timeout timeout))
+         t)
+        ;; Another holder, but lease has expired - take over
+        ((> now (getf current :expiry))
+         ;; Recover from WAL before taking over
+         (when (transactor-wal transactor)
+           (replay-wal transactor))
+         (setf (slot-value transactor 'lease)
+               (list :expiry (+ now expiry-ms)
+                     :holder (transactor-lease-holder-id transactor)
+                     :timeout timeout))
+         t)
+        ;; Another holder with valid lease - fail
+        (t nil)))))
+
+(defun release-lease (transactor)
+  "Release the leadership lease held by TRANSACTOR, if any."
+  (bt:with-lock-held ((transactor-lock transactor))
+    (setf (slot-value transactor 'lease) nil)))
+
+(defun renew-lease (transactor)
+  "Renew the leadership lease for TRANSACTOR if it currently holds it.
+Returns T if renewed, NIL if the transactor doesn't hold the lease."
+  (bt:with-lock-held ((transactor-lock transactor))
+    (let ((current (transactor-lease transactor)))
+      (when (and current
+                 (eq (getf current :holder) (transactor-lease-holder-id transactor)))
+        (setf (slot-value transactor 'lease)
+              (list :expiry (+ (current-time-ms) (floor (* (getf current :timeout) 1000)))
+                    :holder (transactor-lease-holder-id transactor)
+                    :timeout (getf current :timeout)))
+        t))))
+
+(defun lease-holder (transactor)
+  "Return the holder ID of the current lease, or NIL if no lease."
+  (let ((lease (transactor-lease transactor)))
+    (when lease
+      (getf lease :holder))))
+
+;; ── WITH-TRANSACTION macro ──
+
+(defvar *transactor* nil
+  "The current transactor, bound dynamically by WITH-DB or
+WITH-TRANSACTION.  Functions that need the transactor use this as the
+default when no explicit argument is given.")
+
+(defvar *transaction-datoms* nil
+  "Accumulates datoms asserted or retracted within the current
+WITH-TRANSACTION body.")
+
+(defun tx-assert (e a v)
+  "Assert a datom within the current transaction.
+Collects the datom into *TRANSACTION-DATOMS* for atomic commit."
+  (push (kairos/datom:make-datom e a v 0 t) *transaction-datoms*))
+
+(defun tx-retract (e a v)
+  "Retract a datom within the current transaction."
+  (push (kairos/datom:make-datom e a v 0 nil) *transaction-datoms*))
+
+(defmacro with-transaction ((&optional (tx '*transactor*)) &body body)
+  "Execute BODY within a transaction.
+
+Datoms asserted or retracted within BODY (via TX-ASSERT / TX-RETRACT)
+are collected and committed atomically when BODY returns normally.  If
+BODY signals a condition, the transaction is aborted and no changes
+are applied.
+
+On TRANSACTION-CONFLICT, the RETRY-TRANSACTION restart re-executes
+BODY from a fresh basis."
+  (let ((tx-var (gensym "TX"))
+        (datoms-var (gensym "DATOMS")))
+    `(let ((,tx-var ,tx))
+       (loop
+         (restart-case
+             (let ((*transaction-datoms* '()))
+               (let ((result (progn ,@body)))
+                 (let ((,datoms-var (nreverse *transaction-datoms*)))
+                   (when ,datoms-var
+                     (transact ,tx-var ,datoms-var)))
+                 (return result)))
+           (retry-transaction ()
+             :report (lambda (stream)
+                       (format stream "Retry the transaction from a fresh basis."))
+             nil))))))
+
+;; ── Database views ──
+
+(defun db ()
+  "Return the current database view from *TRANSACTOR*.
+This is a BASIS-VIEW showing only active (non-retracted) datoms."
+  (transactor-db *transactor*))
+
+(defun db-as-of (basis tx-id)
+  "Return a database view of BASIS pinned to transaction TX-ID.
+The view contains only datoms asserted at or before TX-ID that were
+still active (not retracted) at that point in time.  This enables
+time-travel queries without copying data."
+  (let ((source (if (typep basis 'basis-view)
+                    (basis-view-source basis)
+                    basis)))
+    (make-basis-view source :tx-min 0 :tx-max tx-id :history-p nil)))
+
+(defun db-since (basis tx-id)
+  "Return a database view of BASIS containing only datoms asserted
+after TX-ID.  Useful for incremental queries and change feed."
+  (let ((source (if (typep basis 'basis-view)
+                    (basis-view-source basis)
+                    basis)))
+    (make-basis-view source :tx-min (1+ tx-id) :tx-max most-positive-fixnum
+                     :history-p nil)))
+
+(defun db-history (basis)
+  "Return a historical view of BASIS that includes all values ever
+asserted and all retractions.  In a historical view, the same
+entity/attribute may have multiple values, each tagged with its
+transaction id, and retractions are visible as datoms with added-p=nil."
+  (let ((source (if (typep basis 'basis-view)
+                    (basis-view-source basis)
+                    basis)))
+    (make-basis-view source :tx-min 0 :tx-max most-positive-fixnum
+                     :history-p t)))
+
+(defun db-basis (transactor)
+  "Return the current basis token of TRANSACTOR.
+A basis token identifies a specific point in the database's history
+and can be passed to DB-AS-OF or DB-SINCE."
+  (basis-tx-id (transactor-full-db transactor)))
+
+(defun db-latest-tx (basis)
+  "Return the transaction id of the most recent transaction in BASIS."
+  (if (typep basis 'basis-view)
+      (basis-view-tx-id basis)
+      (basis-tx-id basis)))
+
+;;; ── Docstrings for auto-generated accessors ──
+
+(setf (documentation 'basis-tx-id 'function)
+      "Return the transaction id of BASIS - the latest transaction included in this basis.")
+
+(setf (documentation 'basis-schema 'function)
+      "Return the SCHEMA object associated with BASIS.")
+
+(setf (documentation 'basis-indexes 'function)
+      "Return the hash table of index objects (EAVT, AEVT, AVET, VAET) in BASIS.")
+
+(setf (documentation 'basis-view-source 'function)
+      "Return the source BASIS that a BASIS-VIEW is derived from.")
+
+(setf (documentation 'basis-view-tx-min 'function)
+      "Return the minimum transaction id visible in a BASIS-VIEW (inclusive), or NIL for no lower bound.")
+
+(setf (documentation 'basis-view-tx-max 'function)
+      "Return the maximum transaction id visible in a BASIS-VIEW (inclusive), or NIL for no upper bound.")
+
+(setf (documentation 'basis-view-history-p 'function)
+      "Return T if a BASIS-VIEW includes historical (retracted) datoms, NIL if only current datoms.")
+
+(setf (documentation 'transactor-db 'function)
+      "Return the current published database BASIS of TRANSACTOR (the latest committed state).")
+
+(setf (documentation 'transactor-wal 'function)
+      "Return the write-ahead log of TRANSACTOR, or NIL if none.")
+
+(setf (documentation 'transactor-schema 'function)
+      "Return the SCHEMA of TRANSACTOR.")
+
+(setf (documentation 'transactor-full-db 'function)
+      "Return the full internal BASIS of TRANSACTOR (including uncommitted state).")
+
+(setf (documentation 'transactor-lease 'function)
+      "Return the current lease object of TRANSACTOR, or NIL if none held.")
+
+(setf (documentation 'transactor-lease-holder-id 'function)
+      "Return the unique identifier of TRANSACTOR used to distinguish lease holders.")

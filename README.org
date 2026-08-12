@@ -1,0 +1,150 @@
+#+title: Kairos
+#+startup: showall
+#+language: en
+
+* What is Kairos?
+
+Kairos is an immutable, time-traveling EAV database with a Datalog
+query engine, written in pure Common Lisp.  It is inspired by Datomic
+but built from the ground up in CL - no foreign database dependency,
+no SQL, no JVM.
+
+The name comes from the Greek καιρός, meaning "the opportune moment"
+- as opposed to *chronos* (sequential time).  A database where you can
+query the state as of any specific moment in time is a kind of kairos
+engine.
+
+* Key features
+
+- *Immutable EAV tuples* :: all data is stored as (entity, attribute,
+  value) triples.  Nothing is ever mutated; changes are new assertions
+  or retractions.
+- *Time travel* :: query the database as-of any past transaction, or
+  since any transaction, or with full history.  No data copying
+  required.
+- *Datalog queries* :: declarative logic queries with rules,
+  unification, and recursion.  No SQL anywhere.
+- *Pure Common Lisp* :: storage, indexing, transactor, query engine -
+  all written in CL.  No foreign database.
+- *Interactive development* :: hot-patch the transactor, redefine
+  schema at the REPL, inspect live indexes.
+
+* Quick start
+
+#+begin_src lisp
+;; Load Kairos
+(asdf:load-system :kairos)
+
+;; Connect to (or create) a database
+(kairos:connect "/data/mydb")
+
+;; Define a schema
+(kairos:defattribute :person/name :db.type/string :db.card/one
+  :doc "A person's full name")
+(kairos:defattribute :person/email :db.type/string :db.card/one
+  :unique :identity)
+(kairos:defattribute :person/employer :db.type/ref :db.card/one)
+
+;; Transact some data
+(kairos:with-transaction ()
+  (kairos:transact
+   (list (kairos:make-datom 1 :person/name "Alice")
+         (kairos:make-datom 1 :person/email "alice@example.com")
+         (kairos:make-datom 1 :person/employer 2)
+         (kairos:make-datom 2 :person/name "Acme Corp"))))
+
+;; Query
+(kairos:q :select (?name ?email)
+          :where ((?p :person/name ?name)
+                  (?p :person/email ?email)))
+
+;; Time travel: who had this email at transaction 5?
+(kairos:q :select (?name)
+          :where ((?p :person/name ?name)
+                  (?p :person/email "alice@example.com"))
+          :in (:as-of 5))
+
+;; Define a rule and use it
+(kairos:defrule (ancestor ?a ?d)
+  (or (parent ?a ?d)
+      (and (parent ?a ?x)
+           (ancestor ?x ?d))))
+
+(kairos:q :select (?descendant)
+          :where ((ancestor 1 ?descendant)))
+
+;; Disconnect
+(kairos:disconnect)
+#+end_src
+
+* Project structure
+
+#+begin_src
+kairos/
+├── kairos.asd          ASDF system definition
+├── README.org          This file
+├── DESIGN.org          Architecture and design rationale
+├── TODO.org            Project task tracking
+├── src/
+│   ├── packages.lisp   All package definitions
+│   ├── conditions.lisp Error conditions and restarts
+│   ├── datom.lisp      EAV tuple model and encoding
+│   ├── schema.lisp     Attribute and schema definitions
+│   ├── cache.lisp      LRU segment cache
+│   ├── api.lisp        Public API (re-exports)
+│   ├── storage/
+│   │   ├── block.lisp      Content-addressed block store
+│   │   ├── segment.lisp    Immutable index segments
+│   │   ├── wal.lisp        Write-ahead log
+│   │   └── btree.lisp      Persistent B-trees
+│   ├── index/
+│   │   ├── eavt.lisp       EAVT index
+│   │   ├── aevt.lisp       AEVT index
+│   │   ├── avet.lisp       AVET index
+│   │   └── vaet.lisp       VAET index
+│   ├── transactor.lisp Single-writer transaction engine
+│   ├── peer.lisp       In-process reader with cache
+│   └── query/
+│       ├── parser.lisp     Datalog query parser
+│       ├── rules.lisp      Rule storage and expansion
+│       ├── compiler.lisp   Datalog to join plan
+│       ├── planner.lisp    Join ordering and cost estimation
+│       └── executor.lisp   Plan execution
+├── tools/
+│   └── api-doc.lisp    API documentation generator
+└── docs/
+    └── API.org         Generated API reference
+#+end_src
+
+* Generating API documentation
+
+The API reference in =docs/API.org= is generated from docstrings by
+introspecting the loaded system.  To regenerate:
+
+#+begin_src bash
+sbcl --non-interactive \
+  --eval '(require :asdf)' \
+  --eval '(push #p"./" asdf:*central-registry*)' \
+  --eval '(asdf:load-system "kairos")' \
+  --load tools/api-doc.lisp \
+  --eval '(kairos/tools/api-doc:generate)'
+#+end_src
+
+Exported symbols without docstrings are flagged as /Undocumented/ in
+the generated reference, so the gap is always visible.
+
+* Dependencies
+
+- SBCL (recommended) or another modern CL implementation
+- ASDF 3+
+- bordeaux-threads, ironclad, cl-ppcre, serapeum, fset, usocket,
+  cl-conspack
+
+* Status
+
+Kairos is in the early design and scaffolding stage.  See =TODO.org=
+for the current task list and progress.
+
+* License
+
+AGPL-3.0-or-later.

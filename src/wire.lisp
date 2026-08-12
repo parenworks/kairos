@@ -1,0 +1,286 @@
+;;;; src/wire.lisp
+;;;; SPDX-License-Identifier: AGPL-3.0-or-later
+;;;;
+;;;; Wire protocol for remote peers using iolib and cl-conspack.
+;;;;
+;;;; The wire protocol allows peers to connect to a remote transactor
+;;;; over TCP.  The protocol is request-response with cl-conspack
+;;;; encoding for compact, typed binary serialization.
+;;;;
+;;;; Message format:
+;;;;   [4 bytes: message length (big-endian)] [payload bytes]
+;;;;
+;;;; Payload is cl-conspack encoded.  Each message is a plist:
+;;;;
+;;;;   Request:  (:op . operation) (:data . data)
+;;;;   Response: (:ok . t/nil) (:data . result) (:error . message)
+;;;;
+;;;; Operations:
+;;;;   :transact   - submit a list of datoms, returns new basis
+;;;;   :query      - execute a query, returns result rows
+;;;;   :sync       - get the current basis token
+;;;;   :db-as-of   - get a basis pinned to a tx-id
+;;;;   :db-since   - get a basis since a tx-id
+;;;;   :entity     - lookup entity by id
+;;;;   :schema     - get the current schema
+;;;;   :ping       - health check
+
+(in-package #:kairos/wire)
+
+(defparameter *default-port* 4242
+  "Default TCP port for the Kairos wire protocol.")
+
+(defparameter *default-host* "127.0.0.1"
+  "Default bind address for the Kairos wire protocol.")
+
+(defparameter *message-max-size* (* 16 1024 1024)
+  "Maximum message size in bytes (16 MB).  Messages larger than this
+are rejected to prevent denial of service.")
+
+;; ── Encoding / decoding ──
+
+(defun encode-message (payload)
+  "Encode PAYLOAD (a plist) as a length-prefixed cl-conspack byte vector."
+  (let ((data (conspack:encode payload)))
+    (let ((len (length data))
+          (buf (make-array (+ 4 (length data))
+                           :element-type '(unsigned-byte 8))))
+      (setf (aref buf 0) (ldb (byte 8 24) len))
+      (setf (aref buf 1) (ldb (byte 8 16) len))
+      (setf (aref buf 2) (ldb (byte 8  8) len))
+      (setf (aref buf 3) (ldb (byte 8  0) len))
+      (replace buf data :start1 4)
+      buf)))
+
+(defun decode-message (stream)
+  "Read a length-prefixed message from STREAM (a binary stream).
+Returns the decoded payload (a plist), or NIL on EOF."
+  (let ((len-bytes (make-array 4 :element-type '(unsigned-byte 8))))
+    (let ((read (read-sequence len-bytes stream)))
+      (when (< read 4)
+        (return-from decode-message nil)))
+    (let ((len (logior (ash (aref len-bytes 0) 24)
+                       (ash (aref len-bytes 1) 16)
+                       (ash (aref len-bytes 2)  8)
+                       (ash (aref len-bytes 3)  0))))
+      (when (> len *message-max-size*)
+        (error "Message too large: ~A bytes (max ~A)" len *message-max-size*))
+      (let ((data (make-array len :element-type '(unsigned-byte 8))))
+        (read-sequence data stream)
+        (conspack:decode data)))))
+
+;; ── Server ──
+
+(defclass wire-server ()
+  ((transactor :initarg :transactor :reader wire-server-transactor
+               :documentation "The transactor backing this server.")
+   (schema :initarg :schema :reader wire-server-schema
+           :documentation "Schema for query compilation.")
+   (rules :initarg :rules :reader wire-server-rules
+          :initform nil
+          :documentation "Rule database for queries.")
+   (host :initarg :host :reader wire-server-host
+         :initform *default-host*)
+   (port :initarg :port :reader wire-server-port
+         :initform *default-port*)
+   (socket :accessor wire-server-socket :initform nil
+           :documentation "The listening socket.")
+   (running :accessor wire-server-running-p :initform nil))
+  (:documentation
+   "A wire protocol server that exposes a transactor over TCP.
+Remote peers can connect to submit transactions, execute queries, and
+sync their basis."))
+
+(defun make-wire-server (transactor &key schema rules host port)
+  "Create a WIRE-SERVER backed by TRANSACTOR.
+SCHEMA is used for query compilation.  RULES is the rule database.
+HOST and PORT specify the bind address (defaults: 127.0.0.1:4242)."
+  (make-instance 'wire-server
+                 :transactor transactor
+                 :schema schema
+                 :rules rules
+                 :host (or host *default-host*)
+                 :port (or port *default-port*)))
+
+(defun start-server (server)
+  "Start the wire SERVER listening on its configured host:port.
+Returns the server.  Call STOP-SERVER to shut it down."
+  (when (wire-server-running-p server)
+    (error "Server is already running."))
+  (let ((socket (iolib:make-socket :connect :passive
+                                    :address-family :ipv4
+                                    :type :stream)))
+    (iolib:bind-address socket iolib:+ipv4-loopback+
+                        :port (wire-server-port server)
+                        :reuse-address t)
+    (iolib:listen-on socket :backlog 8)
+    (setf (wire-server-socket server) socket
+          (wire-server-running-p server) t)
+    server))
+
+(defun stop-server (server)
+  "Stop the wire SERVER and close its listening socket."
+  (when (wire-server-socket server)
+    (close (wire-server-socket server))
+    (setf (wire-server-socket server) nil))
+  (setf (wire-server-running-p server) nil)
+  server)
+
+(defun accept-and-handle (server)
+  "Accept one connection and handle requests until the client
+disconnects, then close.  This is a blocking call.  For concurrent
+handling, call this in a loop (optionally in separate threads).
+Returns NIL when the server socket has been closed."
+  (handler-case
+      (when (wire-server-socket server)
+        (let ((client (iolib:accept-connection (wire-server-socket server))))
+          (when client
+            (unwind-protect
+                 (handle-client server client)
+              (close client)))))
+    (error () nil)))  ; socket closed or other error - exit gracefully
+
+(defun handle-client (server stream)
+  "Handle requests from a client STREAM until disconnection."
+  (loop
+    (let ((request (decode-message stream)))
+      (unless request
+        (return))
+      (let ((response (handle-request server request)))
+        (write-sequence (encode-message response) stream)
+        (finish-output stream)))))
+
+(defun handle-request (server request)
+  "Process a single REQUEST plist and return a response plist."
+  (handler-case
+      (let ((op (getf request :op))
+            (data (getf request :data)))
+        (let ((result (dispatch-op server op data)))
+          (list :ok t :data result)))
+    (error (e)
+      (list :ok nil :error (princ-to-string e)))))
+
+(defun dispatch-op (server op data)
+  "Dispatch operation OP with DATA on SERVER.  Returns the result."
+  (let ((tx (wire-server-transactor server))
+        (schema (wire-server-schema server)))
+    (case op
+      (:ping
+       :pong)
+      (:transact
+       (let ((datoms (mapcar #'kairos/datom:decode-datom data)))
+         (kairos/transactor:transact tx datoms)
+         (kairos/transactor:db-basis tx)))
+      (:query
+       (kairos/query/executor:execute-query
+        data
+        :db (kairos/transactor:transactor-db tx)
+        :rules (wire-server-rules server)
+        :schema schema))
+      (:sync
+       (kairos/transactor:db-basis tx))
+      (:db-as-of
+       (kairos/transactor:db-as-of
+        (kairos/transactor:transactor-db tx) data))
+      (:db-since
+       (kairos/transactor:db-since
+        (kairos/transactor:transactor-db tx) data))
+      (:entity
+       (let ((datoms (kairos/transactor:view-lookup-entity
+                      (kairos/transactor:transactor-db tx) data)))
+         (mapcar #'kairos/datom:encode-datom datoms)))
+      (:schema
+       schema)
+      (otherwise
+       (error "Unknown operation: ~A" op)))))
+
+;; ── Client ──
+
+(defclass wire-client ()
+  ((host :initarg :host :reader wire-client-host
+         :initform *default-host*)
+   (port :initarg :port :reader wire-client-port
+         :initform *default-port*)
+   (socket :accessor wire-client-socket :initform nil))
+  (:documentation
+   "A wire protocol client that connects to a remote Kairos server."))
+
+(defun make-wire-client (&key host port)
+  "Create a WIRE-CLIENT targeting HOST:PORT (defaults: 127.0.0.1:4242)."
+  (make-instance 'wire-client
+                 :host (or host *default-host*)
+                 :port (or port *default-port*)))
+
+(defun client-connect (client)
+  "Connect CLIENT to its target server.  Returns the client."
+  (setf (wire-client-socket client)
+        (iolib:make-socket :connect :active
+                           :address-family :ipv4
+                           :type :stream
+                           :remote-host (wire-client-host client)
+                           :remote-port (wire-client-port client)))
+  client)
+
+(defun client-disconnect (client)
+  "Disconnect CLIENT from its server."
+  (when (wire-client-socket client)
+    (close (wire-client-socket client))
+    (setf (wire-client-socket client) nil))
+  client)
+
+(defun client-connected-p (client)
+  "Return T if CLIENT has an open socket."
+  (and (wire-client-socket client) (open-stream-p (wire-client-socket client))))
+
+(defun client-send (client op &optional data)
+  "Send a request to the server and return the response.
+OP is the operation keyword, DATA is the optional payload."
+  (let ((stream (wire-client-socket client)))
+    (unless stream
+      (error "Client is not connected."))
+    (let ((request (list :op op :data data)))
+      (write-sequence (encode-message request) stream)
+      (finish-output stream)
+      (let ((response (decode-message stream)))
+        (unless response
+          (error "Server closed connection."))
+        (unless (getf response :ok)
+          (error "Server error: ~A" (getf response :error)))
+        (getf response :data)))))
+
+;; ── Convenience client operations ──
+
+(defun client-ping (client)
+  "Send a ping to the server.  Returns :PONG on success."
+  (client-send client :ping))
+
+(defun client-transact (client datoms)
+  "Submit DATOMS (a list of DATOMs) as a transaction.  Returns the new
+basis tx-id."
+  (client-send client :transact
+               (mapcar #'kairos/datom:encode-datom datoms)))
+
+(defun client-query (client query-form)
+  "Execute QUERY-FORM (a Datalog query s-expression) on the server.
+Returns a list of result rows."
+  (client-send client :query query-form))
+
+(defun client-sync (client)
+  "Get the current basis tx-id from the server."
+  (client-send client :sync))
+
+(defun client-entity (client eid)
+  "Look up entity EID on the server.  Returns a list of datoms."
+  (let ((encoded (client-send client :entity eid)))
+    (mapcar #'kairos/datom:decode-datom encoded)))
+
+(defun client-db-as-of (client tx-id)
+  "Get a basis pinned to TX-ID from the server."
+  (client-send client :db-as-of tx-id))
+
+(defun client-db-since (client tx-id)
+  "Get a basis since TX-ID from the server."
+  (client-send client :db-since tx-id))
+
+(setf (documentation 'wire-server-running-p 'function)
+      "Return T if WIRE-SERVER is currently accepting connections.")

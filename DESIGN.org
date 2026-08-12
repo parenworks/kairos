@@ -1,0 +1,320 @@
+#+title: Kairos Design Document
+#+startup: showall
+#+language: en
+
+* Motivation
+
+Kairos is an immutable, time-traveling EAV database with a Datalog
+query engine, written in pure Common Lisp.  It is inspired by Datomic
+(the Clojure-based database from Cognitect) but is built from the
+ground up in Common Lisp to leverage CL's strengths: macros,
+interactive development, CLOS, and conditions/restarts.
+
+The goal is a database that:
+
+- Treats all data as immutable EAV tuples (entity, attribute, value).
+- Supports time travel: any past state can be queried without copying.
+- Uses Datalog as its query language, not SQL.
+- Is written entirely in Common Lisp - no foreign database dependency.
+- Leverages CL's interactive development for schema evolution and
+  debugging.
+
+* Why Datalog, not SQL
+
+SQL is built around tables with fixed schemas.  Kairos stores data as
+EAV tuples where the "schema" is itself just more data.  Datalog is
+the natural query language for this model.
+
+** EAV in SQL is awkward
+
+To express "find all people with an email" in SQL over an EAV table:
+
+#+begin_src sql
+SELECT e.entity, e.value
+FROM datoms e
+WHERE e.attribute = 'person/email';
+#+end_src
+
+Joins get ugly fast - "find people who work at a company in London":
+
+#+begin_src sql
+SELECT p.entity, p.value
+FROM datoms p
+JOIN datoms c ON p.value = c.entity
+WHERE p.attribute = 'person/employer'
+  AND c.attribute = 'company/city'
+  AND c.value = 'London';
+#+end_src
+
+** EAV in Datalog is natural
+
+#+begin_src lisp
+(q :select (?name)
+   :where ((?p :person/name ?name)
+           (?p :person/employer ?c)
+           (:company/city "London")))
+#+end_src
+
+This is not just shorter - it is the natural shape of the data.  EAV
+is a graph of triples; Datalog is logic programming over relations;
+they were made for each other.
+
+** Datalog advantages over SQL for EAV
+
+- *Rules* :: reusable query fragments, like functions but declarative.
+  SQL has no equivalent; you'd inline CTEs repeatedly.
+- *Unification* :: a single variable can appear in multiple positions
+  and the engine finds consistent bindings.  Natural for graph-shaped
+  data.
+- *Recursion* :: first-class.  "Find all descendants of this org" is a
+  recursive rule, trivial in Datalog, painful in SQL (recursive CTEs
+  exist but are clunky).
+- *Negation* :: =not= and =or= as logic primitives, not boolean
+  operators bolted onto a set language.
+- *No schema rigidity* :: adding a new attribute doesn't change any
+  query.  In SQL you'd =ALTER TABLE= or add a join.
+
+* Why pure Common Lisp
+
+A pure CL database means we write the storage layer too - the
+append-only log, the immutable segment store, the B-trees over those
+segments, the block cache, the WAL, the compaction.  No foreign
+database dependency.
+
+** CL advantages for this project
+
+- *Macros* :: the Datalog compiler and query DSL are almost natural.
+  You can build =(q :select (?n) :where ...)= as a compile-time form
+  with no runtime parsing overhead for static queries.
+- *CLOS* :: schema layer essentially for free, with MOP for custom
+  attribute metaclasses.
+- *Interactive development* :: hot-patch a running transactor,
+  redefine classes while keeping state, inspect live indexes in the
+  REPL.
+- *Conditions/restarts* :: transaction conflict resolution can expose
+  restarts to the application - a uniquely CL-shaped feature.
+- *Performance* :: SBCL with type declarations and
+  =(optimize (speed 3) (safety 0))= is competitive with JVM for tight
+  loops on datoms.
+
+** CL challenges (honest assessment)
+
+- *GC pressure* :: Datomic leans on the JVM's mature GCs.  SBCL's GC
+  is good but we'll be allocating many datom objects.  Need a compact
+  datom representation (packed =(unsigned-byte 64)= encoding or typed
+  arrays) rather than cons-heavy structures.
+- *Concurrency* :: =bordeaux-threads= is fine but we'll be
+  hand-rolling lock-free structures, STM-like coordination, and a
+  transactor lease protocol.  No Clojure-style pervasive STM in CL.
+- *Distribution* :: no canonical RPC framework in CL.  We'll roll our
+  own wire protocol or use Clack/Hunchentoot with a binary payload.
+- *Tooling* :: no CL equivalent of Java's monitoring (JMX, flight
+  recorder).  Observability must be built from scratch.
+
+* Architecture
+
+Kairos is organised as a tree of packages, each owning one
+architectural layer.
+
+#+begin_src
+kairos (public API)
+└── kairos/api
+    ├── kairos/datom          EAV tuple model + encoding
+    ├── kairos/schema         attribute & schema definitions (CLOS)
+    ├── kairos/conditions     error conditions + restarts
+    ├── kairos/cache          LRU segment cache
+    ├── kairos/storage/
+    │   ├── block             content-addressed block store
+    │   ├── segment           immutable index segments
+    │   ├── wal               write-ahead log
+    │   └── btree             persistent B-trees
+    ├── kairos/index/
+    │   ├── eavt              Entity, Attribute, Value, Tx
+    │   ├── aevt              Attribute, Entity, Value, Tx
+    │   ├── avet              Attribute, Value, Entity, Tx
+    │   └── vaet              Value, Attribute, Entity, Tx (reverse)
+    ├── kairos/transactor     single-writer transaction engine
+    ├── kairos/peer           in-process reader with cache
+    └── kairos/query/
+        ├── parser            Datalog query parser
+        ├── rules             rule storage and expansion
+        ├── compiler          Datalog → join plan
+        ├── planner           join ordering + cost estimation
+        └── executor          plan execution against a database
+#+end_src
+
+** Datom model
+
+A =DATOM= is the atomic unit of data: a 5-tuple of
+(entity attribute value transaction-id added-p).
+
+- =ENTITY= and =TRANSACTION-ID= are unsigned 64-bit integers.
+- =ATTRIBUTE= is a symbol naming a schema attribute.
+- =VALUE= is a typed scalar or reference.
+- =ADDED-P= distinguishes assertions from retractions.
+
+Datoms are compared and sorted by one of four index keys (EAVT, AEVT,
+AVET, VAET) so that the same datom can serve all four covering indexes
+without reification.
+
+** Schema
+
+The schema is itself data.  Each attribute is a CLOS metaobject
+describing:
+
+- Value type (string, integer, ref, boolean, etc.)
+- Cardinality (one or many)
+- Uniqueness (none, identity, unique)
+- Indexing (whether included in AVET)
+- History retention (whether past values are kept)
+
+Schemas are mutable within a transactor session but immutable once
+committed - a committed schema becomes part of the database's history
+and can be queried as-of any transaction.
+
+** Storage layer
+
+The storage layer is the foundation of Kairos's immutability and
+time-travel semantics.
+
+*** Block store
+
+A =BLOCK-STORE= maps =BLOCK-ID= (SHA-256 hash of content) to an opaque
+octet vector.  Blocks are immutable: once written, their content never
+changes.  Two implementations:
+
+- =FILE-BLOCK-STORE= :: blocks on disk, one file per block, addressed
+  by hex hash with two-level sharding.
+- =MEMORY-BLOCK-STORE= :: in-memory hash table, for testing.
+
+Additional backends (S3, DynamoDB) can be implemented by subclassing
+=BLOCK-STORE=.
+
+*** Segments
+
+A =SEGMENT= is a sorted, immutable vector of datoms plus metadata
+(min/max key, count, key-order).  Segments are the unit of index
+storage: each is content-addressed and stored as a single block.
+
+Segments are never modified in place.  When a segment grows beyond
+=*SEGMENT-THRESHOLD*= datoms it is split; when adjacent segments
+shrink they are merged.  Both operations produce new segment IDs,
+leaving the originals intact for historical queries.
+
+*** Write-ahead log (WAL)
+
+The WAL is the durability primitive.  Every transaction is appended
+to the WAL and fsync'd before being applied to indexes, so that a
+crash at any point leaves a recoverable log of all committed
+transactions.
+
+On startup, the transactor reads the WAL from the beginning, replays
+each transaction into the indexes, and then begins appending.
+
+*** Persistent B-trees
+
+The persistent B-tree organizes segments into a searchable tree.
+Each insert produces a new root, leaving the previous tree intact -
+this is what enables as-of queries without copying data.
+
+** Indexes
+
+Four covering indexes over EAV tuples, each serving a different query
+pattern:
+
+| Index | Sort order       | Serves                                    |
+|-------+------------------+-------------------------------------------|
+| EAVT  | E, A, V, Tx      | "Give me everything about this entity"    |
+| AEVT  | A, E, V, Tx      | "For this attribute, which entities..."   |
+| AVET  | A, V, E, Tx      | "Which entities have this value"          |
+| VAET  | V, A, E, Tx      | "Who references this entity" (reverse)    |
+
+The query planner selects the cheapest index for each scan based on
+which variables are bound and the attribute's selectivity.
+
+** Transactor
+
+The transactor is the only component that accepts writes.  It:
+
+1. Serializes transactions (single-writer).
+2. Validates against the schema.
+3. Appends to the WAL and fsync's.
+4. Applies to all four indexes.
+5. Publishes the new database basis.
+
+In a multi-process deployment, only one transactor holds the lease at
+a time.  =ACQUIRE-LEASE= and =RELEASE-LEASE= manage leadership; if the
+lease expires, another transactor can take over and recover from the
+WAL.
+
+** Peer
+
+A peer runs in the application process and caches index segments from
+storage.  It executes queries locally against cached data, fetching
+missing segments on demand.  Multiple peers can share storage.
+
+Peers never write.  To transact, a peer connects to a transactor
+(write-through) or submits to a remote transactor via a wire protocol.
+
+** Query engine
+
+The query engine has four stages:
+
+1. *Parser* :: s-expression Datalog → =QUERY= struct.
+2. *Compiler* :: =QUERY= → =QUERY-PLAN= (tree of scan/join/filter ops).
+3. *Planner* :: reorder joins, push down filters (cost-based).
+4. *Executor* :: evaluate the plan against the database, streaming
+   results.
+
+*** Query syntax
+
+#+begin_src lisp
+(q :select (?name ?email)
+   :where ((?p :person/name ?name)
+           (?p :person/email ?email))
+   :in (?search-term)
+   :limit 100)
+#+end_src
+
+*** Rules
+
+#+begin_src lisp
+(defrule (ancestor ?a ?d)
+  (or (parent ?a ?d)
+      (and (parent ?a ?x)
+           (ancestor ?x ?d))))
+
+(q :select (?name)
+   :where ((ancestor ?p :person/charlemagne)
+           (?p :person/name ?name)))
+#+end_src
+
+Rules are inlined into queries before planning.  Recursive rules are
+detected and evaluated with semi-naive evaluation.
+
+* Time travel
+
+Because data is never mutated - only asserted or retracted in
+transactions - every past state of the database is recoverable.
+
+- =DB-AS-OF tx-id= :: view pinned to a past transaction.
+- =DB-SINCE tx-id= :: view containing only changes after a transaction.
+- =DB-HISTORY= :: view including all historical values, not just
+  current ones.
+
+No data is copied for these views; they simply restrict which datoms
+are visible based on transaction ids.
+
+* Dependencies
+
+- =bordeaux-threads= :: portable threading.
+- =ironclad= :: SHA-256 hashing for content-addressed blocks.
+- =cl-ppcre= :: regular expressions (used in parser and utilities).
+- =serapeum= :: utility library (ordered sets, function utilities).
+- =fset= :: persistent functional data structures.
+- =usocket= :: socket interface (for future wire protocol).
+- =cl-conspack= :: binary serialization for segments and blocks.
+
+* License
+
+Kairos is licensed under AGPL-3.0-or-later.
