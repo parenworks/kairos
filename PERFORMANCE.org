@@ -30,7 +30,8 @@ Linux x86-64, no WAL persistence --- pure in-memory operation).
 
 ** Read latency: how fast is a single lookup?
 
-![Latency by query pattern (10,000 entities). Log scale — each gridline is 10×. The first two bars are in microseconds; the rest are in milliseconds.](docs/charts/pattern-latency.png)
+#+CAPTION: Latency by query pattern (10,000 entities). Log scale — each gridline is 10×. The first two bars are in microseconds; the rest are in milliseconds.
+[[file:docs/charts/pattern-latency.png]]
 
 | Query pattern                | p50     | p95     | p99     | What it does                          |
 |------------------------------+---------+---------+---------+---------------------------------------|
@@ -58,7 +59,8 @@ In plain English:
 
 ** Read throughput: how many queries per second?
 
-![Read throughput (entity lookups per second) at different database sizes.](docs/charts/read-scaling.png)
+#+CAPTION: Read throughput (entity lookups per second) at different database sizes.
+[[file:docs/charts/read-scaling.png]]
 
 | Entities | Ops/second  | p50 latency |
 |----------+-------------+-------------|
@@ -75,7 +77,8 @@ individual lookups from 1 µs to 5 µs (a 5× increase).
 
 ** Write throughput: how many datoms per second?
 
-![Write throughput at different database sizes. "Single-txn" = one transaction per entity; "Bulk" = all entities in one transaction.](docs/charts/write-scaling.png)
+#+CAPTION: Write throughput at different database sizes. "Single-txn" = one transaction per entity; "Bulk" = all entities in one transaction.
+[[file:docs/charts/write-scaling.png]]
 
 | Entities | Single-txn (datoms/s) | Bulk (datoms/s) |
 |----------+----------------------+-----------------|
@@ -97,7 +100,8 @@ tree is ~3 levels deep, so each insert copies 3 nodes.
 
 ** Latency scaling: how does it grow?
 
-![Entity lookup latency (p50/p95/p99) vs. database size. The B-tree has order 64, so depth = log₆₄(n). The near-flat line shows logarithmic scaling.](docs/charts/latency-scaling.png)
+#+CAPTION: Entity lookup latency (p50/p95/p99) vs. database size. The B-tree has order 64, so depth = log₆₄(n). The near-flat line shows logarithmic scaling.
+[[file:docs/charts/latency-scaling.png]]
 
 | Entities | p50  | p95  | p99  | B-tree depth |
 |----------+------+------+------+--------------|
@@ -122,7 +126,8 @@ to 64× the data to add one more level.
 
 ** Combined throughput overview
 
-![Write and read throughput at different database sizes.](docs/charts/throughput-overview.png)
+#+CAPTION: Write and read throughput at different database sizes.
+[[file:docs/charts/throughput-overview.png]]
 
 ** What these numbers mean
 
@@ -148,9 +153,11 @@ with WAL persistence (disk I/O) will be lower, but the in-memory
 index operations dominate --- the WAL append is a sequential write
 that runs concurrently with index updates.
 
-![Wall-clock time by optimization round. Lower is better.](docs/charts/benchmark-speedup.png)
+#+CAPTION: Wall-clock time by optimization round. Lower is better.
+[[file:docs/charts/benchmark-speedup.png]]
 
-![Total speedup multiplier vs. the original baseline.](docs/charts/speedup-multiplier.png)
+#+CAPTION: Total speedup multiplier vs. the original baseline.
+[[file:docs/charts/speedup-multiplier.png]]
 
 * How I Measured
 
@@ -188,7 +195,8 @@ expensive functions.
 
 * What Was Slow (The Baseline)
 
-![Query path CPU hotspots before optimization. Each bar shows what percentage of CPU time was spent in that function.](docs/charts/query-hotspots.png)
+#+CAPTION: Query path CPU hotspots before optimization. Each bar shows what percentage of CPU time was spent in that function.
+[[file:docs/charts/query-hotspots.png]]
 
 ** The query path was dominated by avoidable overhead
 
@@ -247,11 +255,13 @@ The baseline query workload spent its time like this:
    binary search on separator keys so only children that actually
    overlap the query range are visited.
 
-![Query path CPU by category before optimization. The B-tree layer dominated.](docs/charts/query-cat-before.png)
+#+CAPTION: Query path CPU by category before optimization. The B-tree layer dominated.
+[[file:docs/charts/query-cat-before.png]]
 
 ** The write path had similar issues
 
-![Write path CPU hotspots before optimization.](docs/charts/write-hotspots.png)
+#+CAPTION: Write path CPU hotspots before optimization.
+[[file:docs/charts/write-hotspots.png]]
 
 The write path was dominated by the same B-tree overhead (PCL
 dispatch, array indirection, =length= calls) plus:
@@ -408,7 +418,8 @@ the entire list.
 
 *** Impact
 
-![Query path CPU hotspots after all optimizations. String comparison dropped from 15.8% to 3.3%.](docs/charts/query-cat-after.png)
+#+CAPTION: Query path CPU hotspots after all optimizations. String comparison dropped from 15.8% to 3.3%.
+[[file:docs/charts/query-cat-after.png]]
 
 - =%SP-STRING-COMPARE=: 15.8% → 3.3% (query), 13.7% → GONE (write)
 - =EQUALP=: 4.1% → GONE (key-equal-p now uses =eql=/=string==)
@@ -420,9 +431,11 @@ the entire list.
 These functions appeared in the baseline profile but are completely
 gone after optimization:
 
-![Query path functions eliminated by optimizations.](docs/charts/query-eliminated.png)
+#+CAPTION: Query path functions eliminated by optimizations.
+[[file:docs/charts/query-eliminated.png]]
 
-![Write path functions eliminated by optimizations.](docs/charts/write-eliminated.png)
+#+CAPTION: Write path functions eliminated by optimizations.
+[[file:docs/charts/write-eliminated.png]]
 
 | Function               | Query % | Write % | Why it's gone                          |
 |------------------------+---------+---------+----------------------------------------|
