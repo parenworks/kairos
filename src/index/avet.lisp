@@ -36,6 +36,17 @@ the AVET index."))
                     (avet-tree index) key datom)))
     (make-instance 'avet-index :tree new-tree)))
 
+(defun avet-bulk-insert (index datoms)
+  "Insert DATOMS (a list) into INDEX and return a new AVET-INDEX.
+More efficient than repeated AVET-INSERT because it sorts once and
+uses the B-tree's bulk-insert path."
+  (let ((pairs (mapcar (lambda (d)
+                         (cons (kairos/datom:datom-key d :avet) d))
+                       datoms)))
+    (let ((new-tree (kairos/storage/btree:btree-bulk-insert
+                     (avet-tree index) pairs)))
+      (make-instance 'avet-index :tree new-tree))))
+
 (defun avet-search (index a v &optional e)
   "Search INDEX for datoms matching attribute A and value V, and
 optionally entity E.  Returns a list of matching datoms."

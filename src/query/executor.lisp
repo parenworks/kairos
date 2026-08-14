@@ -305,9 +305,34 @@ Constants are used directly; variables match anything."
                         collect (cons v (lookup-binding row v))))))
 
 (defun execute-distinct (op)
-  "Execute distinct: remove duplicate rows."
+  "Execute distinct: remove duplicate rows.
+Uses a hash table keyed by a canonical row key for O(n) dedup instead
+of the O(n²) REMOVE-DUPLICATES."
   (let ((input-rows (execute-op (kairos/query/compiler:op-distinct-input op))))
-    (remove-duplicates input-rows :test #'bindings-equal)))
+    (if (null input-rows)
+        nil
+        (let ((seen (make-hash-table :test 'equal))
+              (result '()))
+          (dolist (row input-rows (nreverse result))
+            (let ((key (row-canonical-key row)))
+              (unless (gethash key seen)
+                (setf (gethash key seen) t)
+                (push row result))))))))
+
+(defun row-canonical-key (row)
+  "Build a canonical hash key from a binding row.
+Sorts by variable name so rows with the same bindings in different
+order produce the same key."
+  (let ((sorted (sort (copy-list row) #'string< :key (lambda (b) (symbol-name (car b))))))
+    (mapcar (lambda (b) (cons (car b) (canonical-value (cdr b)))) sorted)))
+
+(defun canonical-value (v)
+  "Return a canonical representation of V for hashing.
+Strings are wrapped to distinguish them from symbols with the same
+name.  Other values are used as-is."
+  (typecase v
+    (string (cons :string v))
+    (otherwise v)))
 
 (defun execute-aggregate (op)
   "Execute aggregate: group rows by group-vars and apply aggregate functions."
@@ -351,12 +376,29 @@ Constants are used directly; variables match anything."
     (t (error "Unknown aggregate type: ~A" agg-type))))
 
 (defun bindings-equal (row1 row2)
-  "Compare two binding rows for equality."
+  "Compare two binding rows for equality.
+Optimized: checks length first, then uses EQ for variable comparison
+and a type-dispatching value comparison that avoids EQUALP overhead
+for numbers and symbols."
+  (declare (optimize (speed 3) (safety 0)))
   (and (= (length row1) (length row2))
        (every (lambda (b1)
                 (let ((b2 (assoc (car b1) row2 :test #'eq)))
-                  (and b2 (equalp (cdr b1) (cdr b2)))))
+                  (and b2 (values-equal (cdr b1) (cdr b2)))))
               row1)))
+
+(defun values-equal (v1 v2)
+  "Efficient equality test for binding values.
+Uses EQL for numbers/symbols (the common case) and EQUAL for
+strings/conses, avoiding the overhead of EQUALP."
+  (declare (optimize (speed 3) (safety 0)))
+  (cond
+    ((eq v1 v2) t)
+    ((numberp v1) (and (numberp v2) (= v1 v2)))
+    ((symbolp v1) (and (symbolp v2) (eq v1 v2)))
+    ((stringp v1) (and (stringp v2) (string= v1 v2)))
+    ((consp v1) (and (consp v2) (equal v1 v2)))
+    (t (equalp v1 v2))))
 
 (defun execute-sort (op)
   "Execute sort: order rows by the specified keys."

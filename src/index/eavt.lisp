@@ -33,6 +33,17 @@ The original index is unchanged."
                     (eavt-tree index) key datom)))
     (make-instance 'eavt-index :tree new-tree)))
 
+(defun eavt-bulk-insert (index datoms)
+  "Insert DATOMS (a list) into INDEX and return a new EAVT-INDEX.
+More efficient than repeated EAVT-INSERT because it sorts once and
+uses the B-tree's bulk-insert path."
+  (let ((pairs (mapcar (lambda (d)
+                         (cons (kairos/datom:datom-key d :eavt) d))
+                       datoms)))
+    (let ((new-tree (kairos/storage/btree:btree-bulk-insert
+                     (eavt-tree index) pairs)))
+      (make-instance 'eavt-index :tree new-tree))))
+
 (defun eavt-search (index e a &optional v)
   "Search INDEX for datoms matching entity E and attribute A, and
 optionally value V.  Returns a list of matching datoms."

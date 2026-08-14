@@ -1,0 +1,27 @@
+
+Number of samples:   8000
+Sample interval:     0.005 seconds
+Total sampling time: 40.0 seconds
+Graph cycles:        0
+Sampled threads:
+   #<THREAD tid=1881822 "finalizer" RUNNING {1200451203}> (232/1048576 bytes, 2 hash buckets)
+   #<THREAD tid=1881818 "main thread" RUNNING {1200450003}> (882640/1048576 bytes, 3485 hash buckets)
+
+           Self        Total        Cumul
+  Nr  Count     %  Count     %  Count     %    Calls  Function
+------------------------------------------------------------------------
+   2   1327  16.6   2471  30.9   1327  16.6        -  KAIROS/STORAGE/BTREE::KEY-LESS-P
+   4   1097  13.7   1097  13.7   2424  30.3        -  SB-KERNEL:%SP-STRING-COMPARE
+   6    872  10.9    872  10.9   3296  41.2        -  foreign function pthread_sigmask
+   8    488   6.1   1067  13.3   3784  47.3        -  KAIROS/STORAGE/BTREE::INSERT-AT
+  10    282   3.5    580   7.3   4066  50.8        -  KAIROS/STORAGE/BTREE::REPLACE-AT
+  12    275   3.4   1683  21.0   4341  54.3        -  KAIROS/STORAGE/BTREE::FIND-CHILD-POSITION
+  14    271   3.4    370   4.6   4612  57.6        -  Unknown fn 47662
+  16    243   3.0   6217  77.7   4855  60.7        -  KAIROS/STORAGE/BTREE::INTERNAL-INSERT
+  18    185   2.3   3060  38.3   5040  63.0        -  KAIROS/STORAGE/BTREE::LEAF-INSERT
+  20    172   2.2   1311  16.4   5212  65.1        -  KAIROS/STORAGE/BTREE::FIND-INSERT-POSITION
+  22    122   1.5    122   1.5   5334  66.7        -  FPR-RESTORE
+  24    113   1.4   1334  16.7   5447  68.1        -  KAIROS/STORAGE/BTREE::KEY-LESS-P-OR-EQUAL
+  26     94   1.2     94   1.2   5541  69.3        -  (LAMBDA (SB-PCL::.ARG0.) :IN "SYS:SRC;PCL;BRAID.LISP")
+------------------------------------------------------------------------
+        947  11.8                                     elsewhere

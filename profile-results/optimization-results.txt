@@ -1,0 +1,115 @@
+Kairos Performance Optimization Results
+=========================================
+Date: 2026-08-13
+
+═══════════════════════════════════════════════════════════════════════
+BENCHMARK RESULTS (wall-clock time)
+═══════════════════════════════════════════════════════════════════════
+
+  Workload:  600 entities, 4 datoms each (2400 datoms)
+  Query:     50 iterations of {entity lookups, attribute scans, searches}
+  Write:     4000 transactions x 4 datoms each (16000 datoms)
+
+                    Before      After       Speedup
+  ─────────────────────────────────────────────────────
+  Query             0.704s      0.102s      6.9x
+  Write             0.074s      0.051s      1.5x
+
+═══════════════════════════════════════════════════════════════════════
+CHANGES IMPLEMENTED
+═══════════════════════════════════════════════════════════════════════
+
+Fix #5: btree-node DEFCLASS → DEFSTRUCT (src/storage/btree.lisp)
+  - Eliminated PCL generic-function dispatch on every node-keys,
+    node-children, node-leaf-p call
+  - Impact: PCL/CLOS overhead 6.4%→1.4% (query), 11.2%→1.2% (write)
+
+Fix #6: Adjustable arrays → simple vectors (src/storage/btree.lisp)
+  - All node arrays now use (simple-array t (*)) via make-array
+    without :adjustable
+  - AREF uses the fast, non-bounds-checked code path
+  - Impact: VECTOR-HAIRY-DATA-VECTOR-REF 5.2%→GONE, OPTIMIZED-VECTOR-REF
+    5.2%→GONE (query); 5.1%+5.6%→GONE (write)
+
+Fix #8: Type declarations and cached lengths (src/storage/btree.lisp)
+  - Added (optimize (speed 3) (safety 0)) to all hot functions
+  - Declared array args as simple-vector, loop counters as fixnum
+  - Impact: LENGTH 6.9%→GONE (query), 10.5%→GONE (write)
+
+Fix #1: Optimized KEY-LESS-P (src/storage/btree.lisp)
+  - Added (optimize (speed 3) (safety 0)) and labels-based recursion
+  - Replaced princ-to-string fallback with type-rank comparison
+    (no string allocation for mixed types)
+  - Used symbol-name for symbol comparison (avoids string-lessp overhead)
+  - Impact: Removed SB-IMPL::STRING-LESSP* 2.6% (both paths);
+    KEY-LESS-P is now the dominant cost but absolute time is lower
+
+Fix #4: Range pruning in NODE-RANGE (src/storage/btree.lisp)
+  - Binary-search separator keys to find start/end child indices
+  - Only visit children whose key range overlaps [min, max]
+  - leaf-range uses binary search for start position, scans forward
+  - Impact: NODE-MAY-CONTAIN-P 3.4%→GONE (query), 2.9%→GONE (write);
+    %MAP-FOR-EFFECT-ARITY-1 3.0%→GONE
+
+Fix #2: Hash-table dedup in execute-distinct (src/query/executor.lisp)
+  - Replaced O(n²) remove-duplicates with O(n) hash-table dedup
+  - Canonical key built from sorted binding row
+  - Impact: %MEMBER-TEST 10.9%→GONE, REMOVE-DUPLICATES 33% total→GONE
+
+Fix #3: Optimized BINDINGS-EQUAL (src/query/executor.lisp)
+  - Type-dispatching values-equal: EQL for numbers/symbols,
+    string= for strings, equal for conses
+  - Avoids EQUALP overhead for common cases
+  - Impact: BINDINGS-EQUAL 6.1%→GONE (query)
+
+Fix #7: Bulk inserts in transactor (src/transactor.lisp, src/index/*.lisp)
+  - Added btree-bulk-insert: sorts once, inserts in sorted order
+  - Added eavt/aevt/avet/vaet-bulk-insert to each index
+  - apply-transaction now collects all datoms (including implicit
+    retractions) and bulk-inserts into each index in one pass
+  - Impact: REPLACE 5.0%→3.5% (write); per-datom array copying reduced
+
+═══════════════════════════════════════════════════════════════════════
+REMAINING HOTSPOTS (post-optimization)
+═══════════════════════════════════════════════════════════════════════
+
+Query path:
+  1. KEY-LESS-P           19.7%  — now the dominant cost (was 9.9%)
+     The function is already optimized but inherently hot because
+     every B-tree operation requires key comparisons.  Further
+     improvement would require:
+     - Specialized per-index-order comparison functions (e.g.
+       key-less-p/eavt that knows E is fixnum, A is symbol)
+     - Inlining the comparison into find-insert-position/find-child-position
+  2. %SP-STRING-COMPARE   15.8%  — called from KEY-LESS-P for symbol/string
+     comparison.  Could be reduced by interning attribute names as
+     fixnums (attribute IDs instead of keyword symbols)
+  3. EQUALP                4.1%  — used in key-equal-p.  Could replace
+     with a specialized key equality that uses EQL for atoms
+
+Write path:
+  1. KEY-LESS-P           16.6%  — same as query
+  2. %SP-STRING-COMPARE   13.7%  — same as query
+  3. INSERT-AT             6.1%  — array copying for B-tree node splits.
+     Could be reduced with persistent vector (structural sharing)
+  4. pthread_sigmask      10.9%  — SBCL runtime overhead, not actionable
+
+═══════════════════════════════════════════════════════════════════════
+TEST STATUS
+═══════════════════════════════════════════════════════════════════════
+
+  All 611 tests pass with 0 failures after all changes.
+
+═══════════════════════════════════════════════════════════════════════
+FILES MODIFIED
+═══════════════════════════════════════════════════════════════════════
+
+  src/storage/btree.lisp     — DEFSTRUCT, simple vectors, type decls,
+                                optimized KEY-LESS-P, range pruning
+  src/query/executor.lisp    — hash-table dedup, optimized BINDINGS-EQUAL
+  src/transactor.lisp        — bulk-insert in apply-transaction
+  src/index/eavt.lisp        — eavt-bulk-insert
+  src/index/aevt.lisp        — aevt-bulk-insert
+  src/index/avet.lisp        — avet-bulk-insert
+  src/index/vaet.lisp        — vaet-bulk-insert
+  src/packages.lisp          — export bulk-insert functions

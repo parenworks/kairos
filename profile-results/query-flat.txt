@@ -1,0 +1,27 @@
+
+Number of samples:   10000
+Sample interval:     0.01 seconds
+Total sampling time: 100.0 seconds
+Graph cycles:        0
+Sampled threads:
+   #<THREAD tid=1881822 "finalizer" RUNNING {1200451203}> (224/1048576 bytes, 2 hash buckets)
+   #<THREAD tid=1881818 "main thread" RUNNING {1200450003}> (1327944/2097152 bytes, 5042 hash buckets)
+
+           Self        Total        Cumul
+  Nr  Count     %  Count     %  Count     %    Calls  Function
+------------------------------------------------------------------------
+   2   1972  19.7   3639  36.4   1972  19.7        -  KAIROS/STORAGE/BTREE::KEY-LESS-P
+   4   1581  15.8   1581  15.8   3553  35.5        -  SB-KERNEL:%SP-STRING-COMPARE
+   6    409   4.1    600   6.0   3962  39.6        -  EQUALP
+   8    401   4.0   1567  15.7   4363  43.6        -  KAIROS/STORAGE/BTREE::FIND-CHILD-POSITION
+  10    391   3.9   6556  65.6   4754  47.5        -  KAIROS/STORAGE/BTREE::NODE-RANGE
+  12    293   2.9   3911  39.1   5047  50.5        -  KAIROS/STORAGE/BTREE::LEAF-RANGE
+  14    291   2.9    291   2.9   5338  53.4        -  foreign function pthread_sigmask
+  16    267   2.7    447   4.5   5605  56.0        -  (LABELS SB-IMPL::SXHASH-RECURSE :IN SB-IMPL::PERHAPS-TRUNCATED-EQUAL-HASH)
+  18    263   2.6   2364  23.6   5868  58.7        -  KAIROS/STORAGE/BTREE::KEY-LESS-P-OR-EQUAL
+  20    259   2.6    259   2.6   6127  61.3        -  SB-IMPL::LIST-NREVERSE
+  22    219   2.2   1822  18.2   6346  63.5        -  KAIROS/STORAGE/BTREE::FIND-INSERT-POSITION
+  24    181   1.8    415   4.1   6527  65.3        -  SB-IMPL::GETHASH/EQUAL
+  26    137   1.4    137   1.4   6664  66.6        -  (LAMBDA (SB-PCL::.ARG0.) :IN "SYS:SRC;PCL;BRAID.LISP")
+------------------------------------------------------------------------
+        541   5.4                                     elsewhere

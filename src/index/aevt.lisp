@@ -33,6 +33,17 @@ This is the workhorse for Datalog clauses of the form
                     (aevt-tree index) key datom)))
     (make-instance 'aevt-index :tree new-tree)))
 
+(defun aevt-bulk-insert (index datoms)
+  "Insert DATOMS (a list) into INDEX and return a new AEVT-INDEX.
+More efficient than repeated AEVT-INSERT because it sorts once and
+uses the B-tree's bulk-insert path."
+  (let ((pairs (mapcar (lambda (d)
+                         (cons (kairos/datom:datom-key d :aevt) d))
+                       datoms)))
+    (let ((new-tree (kairos/storage/btree:btree-bulk-insert
+                     (aevt-tree index) pairs)))
+      (make-instance 'aevt-index :tree new-tree))))
+
 (defun aevt-search (index a &optional e v)
   "Search INDEX for datoms matching attribute A, and optionally
 entity E and value V.  Returns a list of matching datoms."

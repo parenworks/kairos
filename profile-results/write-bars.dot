@@ -1,0 +1,30 @@
+digraph bars {
+  graph [rankdir=LR, bgcolor="white", fontname="Helvetica"];
+  node [shape=box, fontname="Helvetica", fontsize=10, style=filled, fillcolor="#4C72B0", fontcolor=white];
+  edge [color="#888888"];
+  "KAIROS_STORAGE_BTREE__KEY_LESS_P" [label="KAIROS/STORAGE/BTREE::KEY-LESS-P  (16.6% self)", width=66.4, fixedsize=true, height=0.4];
+  "SB_KERNEL__SP_STRING_COMPARE" [label="SB-KERNEL:%SP-STRING-COMPARE  (13.7% self)", width=54.8, fixedsize=true, height=0.4];
+  "foreign_function_pthread_sigmask" [label="foreign function pthread_sigmask  (10.9% self)", width=43.6, fixedsize=true, height=0.4];
+  "KAIROS_STORAGE_BTREE__INSERT_AT" [label="KAIROS/STORAGE/BTREE::INSERT-AT  (6.1% self)", width=24.4, fixedsize=true, height=0.4];
+  "KAIROS_STORAGE_BTREE__REPLACE_AT" [label="KAIROS/STORAGE/BTREE::REPLACE-AT  (3.5% self)", width=14.0, fixedsize=true, height=0.4];
+  "KAIROS_STORAGE_BTREE__FIND_CHILD_POSITION" [label="KAIROS/STORAGE/BTREE::FIND-CHILD-POSI...  (3.4% self)", width=13.6, fixedsize=true, height=0.4];
+  "Unknown_fn_47662" [label="Unknown fn 47662  (3.4% self)", width=13.6, fixedsize=true, height=0.4];
+  "KAIROS_STORAGE_BTREE__INTERNAL_INSERT" [label="KAIROS/STORAGE/BTREE::INTERNAL-INSERT  (3.0% self)", width=12.0, fixedsize=true, height=0.4];
+  "KAIROS_STORAGE_BTREE__LEAF_INSERT" [label="KAIROS/STORAGE/BTREE::LEAF-INSERT  (2.3% self)", width=9.2, fixedsize=true, height=0.4];
+  "KAIROS_STORAGE_BTREE__FIND_INSERT_POSITION" [label="KAIROS/STORAGE/BTREE::FIND-INSERT-POS...  (2.2% self)", width=8.8, fixedsize=true, height=0.4];
+  "FPR_RESTORE" [label="FPR-RESTORE  (1.5% self)", width=6.0, fixedsize=true, height=0.4];
+  "KAIROS_STORAGE_BTREE__KEY_LESS_P_OR_EQUAL" [label="KAIROS/STORAGE/BTREE::KEY-LESS-P-OR-E...  (1.4% self)", width=5.6, fixedsize=true, height=0.4];
+  "_LAMBDA__SB_PCL___ARG0____IN__SYS_SRC_PCL_BRAID_LISP__" [label="(LAMBDA (SB-PCL::.ARG0.) :IN \\&SYS:SRC...  (1.2% self)", width=4.8, fixedsize=true, height=0.4];
+  "KAIROS_STORAGE_BTREE__KEY_LESS_P" -> "SB_KERNEL__SP_STRING_COMPARE" [style=invis];
+  "SB_KERNEL__SP_STRING_COMPARE" -> "foreign_function_pthread_sigmask" [style=invis];
+  "foreign_function_pthread_sigmask" -> "KAIROS_STORAGE_BTREE__INSERT_AT" [style=invis];
+  "KAIROS_STORAGE_BTREE__INSERT_AT" -> "KAIROS_STORAGE_BTREE__REPLACE_AT" [style=invis];
+  "KAIROS_STORAGE_BTREE__REPLACE_AT" -> "KAIROS_STORAGE_BTREE__FIND_CHILD_POSITION" [style=invis];
+  "KAIROS_STORAGE_BTREE__FIND_CHILD_POSITION" -> "Unknown_fn_47662" [style=invis];
+  "Unknown_fn_47662" -> "KAIROS_STORAGE_BTREE__INTERNAL_INSERT" [style=invis];
+  "KAIROS_STORAGE_BTREE__INTERNAL_INSERT" -> "KAIROS_STORAGE_BTREE__LEAF_INSERT" [style=invis];
+  "KAIROS_STORAGE_BTREE__LEAF_INSERT" -> "KAIROS_STORAGE_BTREE__FIND_INSERT_POSITION" [style=invis];
+  "KAIROS_STORAGE_BTREE__FIND_INSERT_POSITION" -> "FPR_RESTORE" [style=invis];
+  "FPR_RESTORE" -> "KAIROS_STORAGE_BTREE__KEY_LESS_P_OR_EQUAL" [style=invis];
+  "KAIROS_STORAGE_BTREE__KEY_LESS_P_OR_EQUAL" -> "_LAMBDA__SB_PCL___ARG0____IN__SYS_SRC_PCL_BRAID_LISP__" [style=invis];
+}

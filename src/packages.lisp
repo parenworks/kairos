@@ -374,6 +374,7 @@ system to flush pending writes to disk."))
   (:export #:btree
            #:make-btree
            #:btree-insert
+           #:btree-bulk-insert
            #:btree-lookup
            #:btree-range
            #:btree-delete
@@ -410,6 +411,7 @@ root for later as-of querying."))
            #:eavt-search
            #:eavt-range
            #:eavt-insert
+           #:eavt-bulk-insert
            #:eavt-remove
            #:eavt-empty-p
            #:eavt-lookup-entity)
@@ -427,6 +429,7 @@ given entity id.  EAVT-RANGE supports range scans over entity ids."))
            #:aevt-search
            #:aevt-range
            #:aevt-insert
+           #:aevt-bulk-insert
            #:aevt-remove
            #:aevt-empty-p
            #:aevt-lookup-attribute)
@@ -445,6 +448,7 @@ form (?e :attribute ?v)."))
            #:avet-search
            #:avet-range
            #:avet-insert
+           #:avet-bulk-insert
            #:avet-remove
            #:avet-empty-p
            #:avet-lookup-value)
@@ -463,6 +467,7 @@ given attribute equals a specific value."))
            #:vaet-search
            #:vaet-range
            #:vaet-insert
+           #:vaet-bulk-insert
            #:vaet-remove
            #:vaet-empty-p
            #:vaet-lookup-ref)

@@ -34,6 +34,17 @@ Only meaningful for :db.type/ref attributes."
                     (vaet-tree index) key datom)))
     (make-instance 'vaet-index :tree new-tree)))
 
+(defun vaet-bulk-insert (index datoms)
+  "Insert DATOMS (a list) into INDEX and return a new VAET-INDEX.
+More efficient than repeated VAET-INSERT because it sorts once and
+uses the B-tree's bulk-insert path."
+  (let ((pairs (mapcar (lambda (d)
+                         (cons (kairos/datom:datom-key d :vaet) d))
+                       datoms)))
+    (let ((new-tree (kairos/storage/btree:btree-bulk-insert
+                     (vaet-tree index) pairs)))
+      (make-instance 'vaet-index :tree new-tree))))
+
 (defun vaet-search (index v &optional a e)
   "Search INDEX for datoms whose value (entity ref) is V, and
 optionally matching attribute A and entity E."

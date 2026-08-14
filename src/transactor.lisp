@@ -272,13 +272,18 @@ removed, they are recorded with added-p=nil so that time-travel views
 can reconstruct past states.
 
 For :card-one attributes, asserting a new value automatically generates
-implicit retractions for the previous value."
+implicit retractions for the previous value.
+
+Uses bulk-insert to insert all datoms into each index in a single
+sorted pass, avoiding the per-datom array copying that single inserts
+incur."
   (let ((eavt (basis-index basis :eavt))
         (aevt (basis-index basis :aevt))
         (avet (basis-index basis :avet))
         (vaet (basis-index basis :vaet))
         (schema (basis-schema basis))
-        (implicit-retractions '()))
+        (all-datoms '()))
+    ;; First pass: detect implicit retractions and stamp tx-id
     (map nil (lambda (d)
                (when (kairos/datom:datom-added-p d)
                  ;; For :card-one attributes, find and retract existing values
@@ -300,21 +305,17 @@ implicit retractions for the previous value."
                                               (kairos/datom:datom-a old)
                                               (kairos/datom:datom-v old)
                                               tx-id nil)))
-                             (push retraction implicit-retractions))))))))
+                             (push retraction all-datoms))))))))
                ;; Stamp every datom (assertion or retraction) with the tx-id
                (setf (kairos/datom:datom-tx d) tx-id)
-               ;; Insert into all four indexes - retractions too
-               (setf eavt (kairos/index/eavt:eavt-insert eavt d))
-               (setf aevt (kairos/index/aevt:aevt-insert aevt d))
-               (setf avet (kairos/index/avet:avet-insert avet d))
-               (setf vaet (kairos/index/vaet:vaet-insert vaet d)))
+               (push d all-datoms))
          datoms)
-    ;; Insert implicit retractions for :card-one superseded values
-    (dolist (r (nreverse implicit-retractions))
-      (setf eavt (kairos/index/eavt:eavt-insert eavt r))
-      (setf aevt (kairos/index/aevt:aevt-insert aevt r))
-      (setf avet (kairos/index/avet:avet-insert avet r))
-      (setf vaet (kairos/index/vaet:vaet-insert vaet r)))
+    ;; Bulk-insert all datoms (assertions + implicit retractions) into each index
+    (let ((all (nreverse all-datoms)))
+      (setf eavt (kairos/index/eavt:eavt-bulk-insert eavt all)
+            aevt (kairos/index/aevt:aevt-bulk-insert aevt all)
+            avet (kairos/index/avet:avet-bulk-insert avet all)
+            vaet (kairos/index/vaet:vaet-bulk-insert vaet all)))
     (make-basis :tx-id tx-id
                 :indexes (list :eavt eavt :aevt aevt :avet avet :vaet vaet)
                 :schema (basis-schema basis))))
