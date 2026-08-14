@@ -5,7 +5,7 @@
 * Overview
 
 This document describes the performance optimization work done on the
-Kairos database. It explains what was slow, why it was slow, what we
+Kairos database. It explains what was slow, why it was slow, what I
 changed, and how much faster things got --- in plain English, with the
 technical details preserved for engineers who want to understand the
 internals.
@@ -30,8 +30,7 @@ Linux x86-64, no WAL persistence --- pure in-memory operation).
 
 ** Read latency: how fast is a single lookup?
 
-#+CAPTION: Latency by query pattern (10,000 entities). Log scale — each gridline is 10×. The first two bars are in microseconds; the rest are in milliseconds.
-[[file:charts/pattern-latency.png]]
+![Latency by query pattern (10,000 entities). Log scale — each gridline is 10×. The first two bars are in microseconds; the rest are in milliseconds.](docs/charts/pattern-latency.png)
 
 | Query pattern                | p50     | p95     | p99     | What it does                          |
 |------------------------------+---------+---------+---------+---------------------------------------|
@@ -59,8 +58,7 @@ In plain English:
 
 ** Read throughput: how many queries per second?
 
-#+CAPTION: Read throughput (entity lookups per second) at different database sizes.
-[[file:charts/read-scaling.png]]
+![Read throughput (entity lookups per second) at different database sizes.](docs/charts/read-scaling.png)
 
 | Entities | Ops/second  | p50 latency |
 |----------+-------------+-------------|
@@ -77,8 +75,7 @@ individual lookups from 1 µs to 5 µs (a 5× increase).
 
 ** Write throughput: how many datoms per second?
 
-#+CAPTION: Write throughput at different database sizes. "Single-txn" = one transaction per entity; "Bulk" = all entities in one transaction.
-[[file:charts/write-scaling.png]]
+![Write throughput at different database sizes. "Single-txn" = one transaction per entity; "Bulk" = all entities in one transaction.](docs/charts/write-scaling.png)
 
 | Entities | Single-txn (datoms/s) | Bulk (datoms/s) |
 |----------+----------------------+-----------------|
@@ -100,8 +97,7 @@ tree is ~3 levels deep, so each insert copies 3 nodes.
 
 ** Latency scaling: how does it grow?
 
-#+CAPTION: Entity lookup latency (p50/p95/p99) vs. database size. The B-tree has order 64, so depth = log₆₄(n). The near-flat line shows logarithmic scaling.
-[[file:charts/latency-scaling.png]]
+![Entity lookup latency (p50/p95/p99) vs. database size. The B-tree has order 64, so depth = log₆₄(n). The near-flat line shows logarithmic scaling.](docs/charts/latency-scaling.png)
 
 | Entities | p50  | p95  | p99  | B-tree depth |
 |----------+------+------+------+--------------|
@@ -126,8 +122,7 @@ to 64× the data to add one more level.
 
 ** Combined throughput overview
 
-#+CAPTION: Write and read throughput at different database sizes.
-[[file:charts/throughput-overview.png]]
+![Write and read throughput at different database sizes.](docs/charts/throughput-overview.png)
 
 ** What these numbers mean
 
@@ -153,19 +148,17 @@ with WAL persistence (disk I/O) will be lower, but the in-memory
 index operations dominate --- the WAL append is a sequential write
 that runs concurrently with index updates.
 
-#+CAPTION: Wall-clock time by optimization round. Lower is better.
-[[file:charts/benchmark-speedup.png]]
+![Wall-clock time by optimization round. Lower is better.](docs/charts/benchmark-speedup.png)
 
-#+CAPTION: Total speedup multiplier vs. the original baseline.
-[[file:charts/speedup-multiplier.png]]
+![Total speedup multiplier vs. the original baseline.](docs/charts/speedup-multiplier.png)
 
-* How We Measured
+* How I Measured
 
 ** The benchmark workload
 
-We built a test database with 600 entities, each having 4 attributes
+I built a test database with 600 entities, each having 4 attributes
 (name, age, email, and a reference to another entity) --- 2,400 datoms
-total. Then we ran two workloads:
+total. Then I ran two workloads:
 
 - *Query workload* (50 iterations): Look up every entity by ID, scan
   every attribute, and search for specific entity-attribute-value
@@ -179,24 +172,23 @@ total. Then we ran two workloads:
 
 ** The profiler
 
-We used =sb-sprof=, SBCL's built-in statistical profiler. Unlike
+I used =sb-sprof=, SBCL's built-in statistical profiler. Unlike
 instrumenting profilers (which insert tracking code into every
 function call and slow everything down), a statistical profiler
 interrupts the program at regular intervals and records what function
 is currently executing. After 10,000 samples (query) or 8,000 samples
-(write), we get a statistical picture of where CPU time is spent.
+(write), I get a statistical picture of where CPU time is spent.
 
 The "Self %" column means: what percentage of samples were taken
 while this specific function was running (not counting functions it
-called). "Total %" includes time spent in callees. We focus on "Self
-%" because it tells us which functions are inherently expensive, as
+called). "Total %" includes time spent in callees. I focus on "Self
+%" because it tells me which functions are inherently expensive, as
 opposed to functions that are expensive only because they call other
 expensive functions.
 
 * What Was Slow (The Baseline)
 
-#+CAPTION: Query path CPU hotspots before optimization. Each bar shows what percentage of CPU time was spent in that function.
-[[file:charts/query-hotspots.png]]
+![Query path CPU hotspots before optimization. Each bar shows what percentage of CPU time was spent in that function.](docs/charts/query-hotspots.png)
 
 ** The query path was dominated by avoidable overhead
 
@@ -209,7 +201,7 @@ The baseline query workload spent its time like this:
    against every other row --- an O(n²) algorithm. For 600 entities,
    that's 360,000 comparisons per query. In plain English: to remove
    duplicates from a list of 600 items, it was checking each item
-   against all 599 others. We replaced this with a hash table, which
+   against all 599 others. I replaced this with a hash table, which
    does the same job in 600 operations (O(n)).
 
 2. *PCL dispatch (6.4%)* --- Every time the B-tree code accessed a
@@ -219,14 +211,14 @@ The baseline query workload spent its time like this:
    reading a field from a struct, the code asked "what kind of object
    is this? what method should I call to get its keys?" every single
    time. The answer was always the same because there was only one
-   kind of node. We changed =btree-node= from a =defclass= to a
+   kind of node. I changed =btree-node= from a =defclass= to a
    =defstruct=, which gives direct slot access with no dispatch.
 
 3. *LENGTH (6.9%)* --- The =length= function was being called on
    arrays inside hot loops to get their size. SBCL couldn't optimize
    this away because the arrays were typed as adjustable (meaning
    their size could change), so =length= had to check the array's
-   fill pointer every time. We changed to fixed-size simple arrays
+   fill pointer every time. I changed to fixed-size simple arrays
    and added explicit type declarations so the compiler caches the
    length.
 
@@ -235,14 +227,14 @@ The baseline query workload spent its time like this:
    the code used =equalp= to compare values. =equalp= is a
    general-purpose equality test that handles any type, but it's slow
    because it doesn't know what types it's comparing ahead of time.
-   We wrote a specialized comparison that checks the type first:
+   I wrote a specialized comparison that checks the type first:
    numbers use === (one CPU instruction), strings use =string==, and
    only unknown types fall through to =equalp=.
 
 5. *VECTOR-HAIRY-DATA-VECTOR-REF (5.2%)* --- This is SBCL's internal
    name for "reading an element from an adjustable array." Adjustable
    arrays have extra indirection because they might be displaced onto
-   another array or have a fill pointer. We switched to simple
+   another array or have a fill pointer. I switched to simple
    vectors (fixed-size, no indirection), which use a direct memory
    access.
 
@@ -251,17 +243,15 @@ The baseline query workload spent its time like this:
    checked every child of every internal node to see if it *might*
    contain keys in the range. It did this by comparing the child's
    key range against the query range. But it visited *all* children
-   instead of using binary search to skip irrelevant ones. We added
+   instead of using binary search to skip irrelevant ones. I added
    binary search on separator keys so only children that actually
    overlap the query range are visited.
 
-#+CAPTION: Query path CPU by category before optimization. The B-tree layer dominated.
-[[file:charts/query-cat-before.png]]
+![Query path CPU by category before optimization. The B-tree layer dominated.](docs/charts/query-cat-before.png)
 
 ** The write path had similar issues
 
-#+CAPTION: Write path CPU hotspots before optimization.
-[[file:charts/write-hotspots.png]]
+![Write path CPU hotspots before optimization.](docs/charts/write-hotspots.png)
 
 The write path was dominated by the same B-tree overhead (PCL
 dispatch, array indirection, =length= calls) plus:
@@ -269,11 +259,11 @@ dispatch, array indirection, =length= calls) plus:
 - *REPLACE (5.0%)* --- Every B-tree insert copies the node's array to
   maintain immutability (the old tree stays valid for historical
   queries). The =replace= function copies the entire array even when
-  only one element changes. We added bulk insert to amortize this:
-  instead of copying the array 4 times for 4 datoms, we sort them
+  only one element changes. I added bulk insert to amortize this:
+  instead of copying the array 4 times for 4 datoms, I sort them
   once and insert them in a single pass.
 
-* What We Changed
+* What I Changed
 
 ** Round 1: B-tree and Query Executor (8 fixes)
 
@@ -393,7 +383,7 @@ comparison on the attribute name.
 
 *** The fix: attribute IDs
 
-We assigned each attribute a unique fixnum (integer) ID at schema
+I assigned each attribute a unique fixnum (integer) ID at schema
 registration time. =:person/name= might become =0=, =:person/age=
 becomes =1=, etc. Key comparison between two fixnums is a single CPU
 instruction (=CMP= + =JCC=), versus the character-by-character string
@@ -406,20 +396,19 @@ fallback (for tests that don't register attributes).
 
 *** Specialized key comparison
 
-We also added a fast path in =key-less-p= for the common case where
+I also added a fast path in =key-less-p= for the common case where
 both elements being compared are integers. Since =E= (entity ID),
 =AID= (attribute ID), and =TX= (transaction ID) are all fixnums, 3
 of the 4 key positions always hit the fast path. Only the =V= (value)
 position needs full type dispatch.
 
-We also rewrote =key-equal-p= to use =eql= for integers and symbols
+I also rewrote =key-equal-p= to use =eql= for integers and symbols
 (one instruction) and =string== for strings, instead of =equalp= on
 the entire list.
 
 *** Impact
 
-#+CAPTION: Query path CPU hotspots after all optimizations. String comparison dropped from 15.8% to 3.3%.
-[[file:charts/query-cat-after.png]]
+![Query path CPU hotspots after all optimizations. String comparison dropped from 15.8% to 3.3%.](docs/charts/query-cat-after.png)
 
 - =%SP-STRING-COMPARE=: 15.8% → 3.3% (query), 13.7% → GONE (write)
 - =EQUALP=: 4.1% → GONE (key-equal-p now uses =eql=/=string==)
@@ -431,11 +420,9 @@ the entire list.
 These functions appeared in the baseline profile but are completely
 gone after optimization:
 
-#+CAPTION: Query path functions eliminated by optimizations.
-[[file:charts/query-eliminated.png]]
+![Query path functions eliminated by optimizations.](docs/charts/query-eliminated.png)
 
-#+CAPTION: Write path functions eliminated by optimizations.
-[[file:charts/write-eliminated.png]]
+![Write path functions eliminated by optimizations.](docs/charts/write-eliminated.png)
 
 | Function               | Query % | Write % | Why it's gone                          |
 |------------------------+---------+---------+----------------------------------------|
@@ -468,11 +455,11 @@ After all optimizations, the remaining hotspots are:
 2. *=%SP-STRING-COMPARE= (3.3%)* --- Still called for the value (V)
    position when values are strings. This is unavoidable: string
    values must be compared by content. Could be reduced by
-   interning common string values as fixnums (like we did for
+   interning common string values as fixnums (like I did for
    attributes), but this would require a string interning table.
 
 3. *SXHASH-RECURSE (3.3%)* --- Hash table operations in the query
-   executor (the dedup hash table we added in Fix 6). The hash
+   executor (the dedup hash table I added in Fix 6). The hash
    function walks list structures to compute a hash. Could be
    optimized by pre-computing row hashes.
 
@@ -668,7 +655,7 @@ a new tree, leaving the old one intact. This is essential for
 time-travel queries --- you can query the database as of any past
 transaction by reading from the old tree root. The cost is that
 every insert copies the nodes along the insertion path (typically 2-3
-nodes for our tree depth).
+nodes for this tree depth).
 
 ** The transactor
 

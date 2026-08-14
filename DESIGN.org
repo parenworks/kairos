@@ -76,7 +76,7 @@ they were made for each other.
 
 * Why pure Common Lisp
 
-A pure CL database means we write the storage layer too - the
+A pure CL database means I write the storage layer too - the
 append-only log, the immutable segment store, the B-trees over those
 segments, the block cache, the WAL, the compaction.  No foreign
 database dependency.
@@ -100,13 +100,13 @@ database dependency.
 ** CL challenges (honest assessment)
 
 - *GC pressure* :: Datomic leans on the JVM's mature GCs.  SBCL's GC
-  is good but we'll be allocating many datom objects.  Need a compact
+  is good but I'll be allocating many datom objects.  Need a compact
   datom representation (packed =(unsigned-byte 64)= encoding or typed
   arrays) rather than cons-heavy structures.
-- *Concurrency* :: =bordeaux-threads= is fine but we'll be
+- *Concurrency* :: =bordeaux-threads= is fine but I'll be
   hand-rolling lock-free structures, STM-like coordination, and a
   transactor lease protocol.  No Clojure-style pervasive STM in CL.
-- *Distribution* :: no canonical RPC framework in CL.  We roll our
+- *Distribution* :: no canonical RPC framework in CL.  I roll my
   own wire protocol using iolib for TCP and cl-conspack for binary
   serialization.
 - *Tooling* :: no CL equivalent of Java's monitoring (JMX, flight

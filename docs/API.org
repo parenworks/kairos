@@ -1186,7 +1186,7 @@ The file should contain at least 32 bytes of random data.
 
 Convert a 12-byte nonce to a 16-byte AES initialization vector.
 The nonce is zero-padded to 16 bytes.  This is safe because AES-CTR
-treats the IV as a counter: the first 12 bytes are our nonce and the
+treats the IV as a counter: the first 12 bytes are the nonce and the
 last 4 bytes are the block counter (incremented internally by Ironclad).
 *** =role-allows-p=
 
