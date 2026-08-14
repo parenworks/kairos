@@ -44,6 +44,45 @@ they participate in."
   (tx 0 :type (unsigned-byte 64))
   (added-p t :type boolean))
 
+;; ── Attribute ID registry ──
+;;
+;; Each attribute name (keyword symbol) is assigned a unique fixnum ID
+;; at registration time.  This ID is used in B-tree sort keys instead
+;; of the symbol itself, so that key comparison uses fast numeric (<)
+;; instead of STRING< on symbol names.  The mapping is global because
+;; attribute names are globally unique keywords.
+
+(defvar *attribute-ids* (make-hash-table :test 'eq)
+  "Hash table mapping attribute name (symbol) → fixnum ID.")
+
+(defvar *id-attributes* (make-array 0 :adjustable t :fill-pointer 0)
+  "Vector mapping fixnum ID → attribute name (symbol).")
+
+(defvar *next-attribute-id* 0
+  "Next attribute ID to assign.")
+
+(declaim (inline attribute-id attribute-name-for-id))
+
+(defun attribute-id (name)
+  "Return the fixnum ID for attribute NAME, or NIL if unregistered."
+  (gethash name *attribute-ids*))
+
+(defun attribute-name-for-id (id)
+  "Return the attribute name (symbol) for fixnum ID, or NIL."
+  (when (and (>= id 0) (< id (length *id-attributes*)))
+    (aref *id-attributes* id)))
+
+(defun register-attribute-id (name)
+  "Assign a fixnum ID to attribute NAME if not already assigned.
+Returns the ID.  Called automatically by schema:register-attribute."
+  (declare (optimize (speed 3) (safety 0)))
+  (or (gethash name *attribute-ids*)
+      (let ((id *next-attribute-id*))
+        (setf (gethash name *attribute-ids*) id)
+        (vector-push-extend name *id-attributes*)
+        (incf *next-attribute-id*)
+        id)))
+
 (defun datom= (d1 d2)
   "Return T if D1 and D2 are the same datom (all five slots equal)."
   (and (eql (datom-e d1) (datom-e d2))
@@ -57,29 +96,47 @@ they participate in."
 
 ORDER is one of :eavt, :aevt, :avet, :vaet.  The key is a list of
 comparable values suitable for passing to CL:SORT or
-SERAPEUM:ORDERED-SET."
+SERAPEUM:ORDERED-SET.
+
+The attribute position in the key uses a fixnum ID (via
+ATTRIBUTE-ID) instead of the symbol name, so that B-tree key
+comparison uses fast numeric (<) instead of STRING<."
   (ecase order
     (:eavt (eavt-key datom))
     (:aevt (aevt-key datom))
     (:avet (avet-key datom))
     (:vaet (vaet-key datom))))
 
+(declaim (inline attr-id-or-self))
+
+(defun attr-id-or-self (a)
+  "Return the fixnum ID for attribute A, or A itself if unregistered.
+This allows keys to work even before schema registration (e.g. in
+tests), falling back to symbol comparison."
+  (declare (optimize (speed 3) (safety 0)))
+  (let ((id (gethash a *attribute-ids*)))
+    (if id id a)))
+
 (defun eavt-key (datom)
-  "Return the EAVT sort key: (E A V TX)."
-  (list (datom-e datom) (datom-a datom) (datom-v datom) (datom-tx datom)))
+  "Return the EAVT sort key: (E AID V TX).
+AID is the fixnum attribute ID (falls back to the symbol if unregistered)."
+  (list (datom-e datom) (attr-id-or-self (datom-a datom))
+        (datom-v datom) (datom-tx datom)))
 
 (defun aevt-key (datom)
-  "Return the AEVT sort key: (A E V TX)."
-  (list (datom-a datom) (datom-e datom) (datom-v datom) (datom-tx datom)))
+  "Return the AEVT sort key: (AID E V TX)."
+  (list (attr-id-or-self (datom-a datom)) (datom-e datom)
+        (datom-v datom) (datom-tx datom)))
 
 (defun avet-key (datom)
-  "Return the AVET sort key: (A V E TX)."
-  (list (datom-a datom) (datom-v datom) (datom-e datom) (datom-tx datom)))
+  "Return the AVET sort key: (AID V E TX)."
+  (list (attr-id-or-self (datom-a datom)) (datom-v datom)
+        (datom-e datom) (datom-tx datom)))
 
 (defun vaet-key (datom)
-  "Return the VAET sort key: (V A E TX).
-Only meaningful for :db.type/ref attributes."
-  (list (datom-v datom) (datom-a datom) (datom-e datom) (datom-tx datom)))
+  "Return the VAET sort key: (V AID E TX)."
+  (list (datom-v datom) (attr-id-or-self (datom-a datom))
+        (datom-e datom) (datom-tx datom)))
 
 ;; ── Binary encoding primitives ──
 ;;

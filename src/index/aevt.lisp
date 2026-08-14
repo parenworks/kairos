@@ -48,16 +48,17 @@ uses the B-tree's bulk-insert path."
   "Search INDEX for datoms matching attribute A, and optionally
 entity E and value V.  Returns a list of matching datoms."
   (let* ((tree (aevt-tree index))
+         (aid (kairos/datom:attr-id-or-self a))
          (min-key (if e
                       (if v
-                          (list a e v nil)
-                          (list a e nil nil))
-                      (list a nil nil nil)))
+                          (list aid e v nil)
+                          (list aid e nil nil))
+                      (list aid nil nil nil)))
          (max-key (if e
                       (if v
-                          (list a e v t)
-                          (list a e t t))
-                      (list a t t t)))
+                          (list aid e v t)
+                          (list aid e t t))
+                      (list aid t t t)))
          (pairs (kairos/storage/btree:btree-range tree min-key max-key)))
     (mapcar #'cdr pairs)))
 
@@ -65,16 +66,18 @@ entity E and value V.  Returns a list of matching datoms."
   "Return all datoms in INDEX with attribute A and entity ids in
 [E-MIN, E-MAX]."
   (let* ((tree (aevt-tree index))
-         (min-key (list a e-min nil nil))
-         (max-key (list a e-max t t))
+         (aid (kairos/datom:attr-id-or-self a))
+         (min-key (list aid e-min nil nil))
+         (max-key (list aid e-max t t))
          (pairs (kairos/storage/btree:btree-range tree min-key max-key)))
     (mapcar #'cdr pairs)))
 
 (defun aevt-lookup-attribute (index attribute)
   "Return all datoms in INDEX with the given ATTRIBUTE name."
   (let* ((tree (aevt-tree index))
-         (min-key (list attribute nil nil nil))
-         (max-key (list attribute t t t))
+         (aid (kairos/datom:attr-id-or-self attribute))
+         (min-key (list aid nil nil nil))
+         (max-key (list aid t t t))
          (pairs (kairos/storage/btree:btree-range tree min-key max-key)))
     (mapcar #'cdr pairs)))
 

@@ -4,24 +4,24 @@ Sample interval:     0.01 seconds
 Total sampling time: 100.0 seconds
 Graph cycles:        0
 Sampled threads:
-   #<THREAD tid=1881822 "finalizer" RUNNING {1200451203}> (224/1048576 bytes, 2 hash buckets)
-   #<THREAD tid=1881818 "main thread" RUNNING {1200450003}> (1327944/2097152 bytes, 5042 hash buckets)
+   #<THREAD tid=2148995 "finalizer" RUNNING {1200451203}> (128/1048576 bytes, 1 hash buckets)
+   #<THREAD tid=2148991 "main thread" RUNNING {1200450003}> (1185232/2097152 bytes, 4663 hash buckets)
 
            Self        Total        Cumul
   Nr  Count     %  Count     %  Count     %    Calls  Function
 ------------------------------------------------------------------------
-   2   1972  19.7   3639  36.4   1972  19.7        -  KAIROS/STORAGE/BTREE::KEY-LESS-P
-   4   1581  15.8   1581  15.8   3553  35.5        -  SB-KERNEL:%SP-STRING-COMPARE
-   6    409   4.1    600   6.0   3962  39.6        -  EQUALP
-   8    401   4.0   1567  15.7   4363  43.6        -  KAIROS/STORAGE/BTREE::FIND-CHILD-POSITION
-  10    391   3.9   6556  65.6   4754  47.5        -  KAIROS/STORAGE/BTREE::NODE-RANGE
-  12    293   2.9   3911  39.1   5047  50.5        -  KAIROS/STORAGE/BTREE::LEAF-RANGE
-  14    291   2.9    291   2.9   5338  53.4        -  foreign function pthread_sigmask
-  16    267   2.7    447   4.5   5605  56.0        -  (LABELS SB-IMPL::SXHASH-RECURSE :IN SB-IMPL::PERHAPS-TRUNCATED-EQUAL-HASH)
-  18    263   2.6   2364  23.6   5868  58.7        -  KAIROS/STORAGE/BTREE::KEY-LESS-P-OR-EQUAL
-  20    259   2.6    259   2.6   6127  61.3        -  SB-IMPL::LIST-NREVERSE
-  22    219   2.2   1822  18.2   6346  63.5        -  KAIROS/STORAGE/BTREE::FIND-INSERT-POSITION
-  24    181   1.8    415   4.1   6527  65.3        -  SB-IMPL::GETHASH/EQUAL
-  26    137   1.4    137   1.4   6664  66.6        -  (LAMBDA (SB-PCL::.ARG0.) :IN "SYS:SRC;PCL;BRAID.LISP")
+   2   1955  19.5   2414  24.1   1955  19.5        -  Unknown fn 47715
+   4    568   5.7   1965  19.6   2523  25.2        -  KAIROS/STORAGE/BTREE::KEY-LESS-P-OR-EQUAL
+   6    520   5.2   1739  17.4   3043  30.4        -  KAIROS/STORAGE/BTREE::FIND-CHILD-POSITION
+   8    405   4.1   5631  56.3   3448  34.5        -  KAIROS/STORAGE/BTREE::NODE-RANGE
+  10    330   3.3    330   3.3   3778  37.8        -  SB-KERNEL:%SP-STRING-COMPARE
+  12    329   3.3    545   5.4   4107  41.1        -  (LABELS SB-IMPL::SXHASH-RECURSE :IN SB-IMPL::PERHAPS-TRUNCATED-EQUAL-HASH)
+  14    324   3.2    324   3.2   4431  44.3        -  foreign function pthread_sigmask
+  16    273   2.7   1441  14.4   4704  47.0        -  KAIROS/STORAGE/BTREE::FIND-INSERT-POSITION
+  18    273   2.7    273   2.7   4977  49.8        -  SB-IMPL::LIST-NREVERSE
+  20    270   2.7    270   2.7   5247  52.5        -  GENERIC-<
+  22    259   2.6    524   5.2   5506  55.1        -  SB-IMPL::GETHASH/EQUAL
+  24    247   2.5   2652  26.5   5753  57.5        -  KAIROS/STORAGE/BTREE::LEAF-RANGE
+  26    212   2.1   6371  63.7   5965  59.7        -  KAIROS/TRANSACTOR:DATOM-IN-VIEW-P
 ------------------------------------------------------------------------
-        541   5.4                                     elsewhere
+        707   7.1                                     elsewhere

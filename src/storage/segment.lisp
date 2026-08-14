@@ -51,8 +51,9 @@ second argument when sorted under KEY-ORDER."
 
 (defun datom-key-less-p (k1 k2)
   "Return T if sort key K1 is less than K2.
-Keys are lists; comparison is element-wise, with symbols compared by
-string, numbers by value, and strings by char."
+Keys are lists; comparison is element-wise.  Mixed types are ordered
+by type rank (number < symbol < string < other) to ensure a consistent
+total order even when attribute positions mix fixnum IDs and symbols."
   (cond
     ((and (null k1) (null k2)) nil)
     ((null k1) t)
@@ -73,8 +74,21 @@ string, numbers by value, and strings by char."
        ((string-greaterp (car k1) (car k2)) nil)
        (t (datom-key-less-p (cdr k1) (cdr k2)))))
     (t
-     (string-lessp (princ-to-string (car k1))
-                   (princ-to-string (car k2))))))
+     (let ((r1 (seg-type-rank (car k1)))
+           (r2 (seg-type-rank (car k2))))
+       (cond
+         ((< r1 r2) t)
+         ((> r1 r2) nil)
+         (t (datom-key-less-p (cdr k1) (cdr k2))))))))
+
+(defun seg-type-rank (x)
+  "Return a fixnum rank for X's type for mixed-type ordering."
+  (cond
+    ((null x) 0)
+    ((numberp x) 1)
+    ((symbolp x) 2)
+    ((stringp x) 3)
+    (t 4)))
 
 (defun segment-encode (segment)
   "Encode SEGMENT into an octet vector for block storage.
@@ -150,7 +164,8 @@ Returns the matching datom or NIL."
           (t         (binary-search datoms key order (1+ mid) hi))))))
 
 (defun compare-keys (k1 k2)
-  "Compare two sort keys.  Returns -1, 0, or 1."
+  "Compare two sort keys.  Returns -1, 0, or 1.
+Mixed types are ordered by type rank for consistent total ordering."
   (cond
     ((and (null k1) (null k2)) 0)
     ((null k1) -1)
@@ -171,11 +186,11 @@ Returns the matching datom or NIL."
        ((string-greaterp (car k1) (car k2)) 1)
        (t (compare-keys (cdr k1) (cdr k2)))))
     (t
-     (let ((s1 (princ-to-string (car k1)))
-           (s2 (princ-to-string (car k2))))
+     (let ((r1 (seg-type-rank (car k1)))
+           (r2 (seg-type-rank (car k2))))
        (cond
-         ((string-lessp s1 s2) -1)
-         ((string-greaterp s1 s2) 1)
+         ((< r1 r2) -1)
+         ((> r1 r2) 1)
          (t (compare-keys (cdr k1) (cdr k2))))))))
 
 (defun segment-merge (seg1 seg2)

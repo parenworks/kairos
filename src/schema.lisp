@@ -60,9 +60,12 @@ UNREGISTER-ATTRIBUTE removes one."))
 
 (defun register-attribute (schema attribute)
   "Add or replace ATTRIBUTE in SCHEMA.
-If an attribute with the same name already exists it is replaced."
+If an attribute with the same name already exists it is replaced.
+Also assigns a global fixnum ID to the attribute name for fast B-tree
+key comparison (see kairos/datom:register-attribute-id)."
   (setf (gethash (attribute-name attribute) (schema-attributes schema))
-        attribute))
+        attribute)
+  (kairos/datom:register-attribute-id (attribute-name attribute)))
 
 (defun unregister-attribute (schema name)
   "Remove the attribute named NAME from SCHEMA.

@@ -431,14 +431,31 @@ time, even after further inserts have produced new roots."
 ;; treated as greater than any non-T value (useful for wildcard upper
 ;; bounds).
 
-(declaim (inline key-equal-p key-less-p-or-equal))
+(declaim (inline key-equal-p key-less-p-or-equal fast-< fast-=))
+
+(defun fast-< (a b)
+  "Fast numeric less-than for integers.  Inlined to a single CMP+JCC
+when args are fixnums."
+  (declare (optimize (speed 3) (safety 0)))
+  (< a b))
+
+(defun fast-= (a b)
+  "Fast numeric equality for integers."
+  (declare (optimize (speed 3) (safety 0)))
+  (= a b))
 
 (defun key-less-p (k1 k2)
   "Return T if key K1 < K2.
-Keys are lists compared element-wise.  NIL as an element is treated as
-less than any non-NIL value (useful for wildcard lower bounds in range
-queries).  T as an element is treated as greater than any non-T value
-(useful for wildcard upper bounds)."
+Keys are 4-element lists compared element-wise.
+
+Optimized fast path: when both first elements are fixnums (the common
+case for E, attribute-ID, and TX positions), compares them directly
+without type checks.  Falls back to full type-dispatching comparison
+for value positions (strings, symbols, etc.).
+
+NIL as an element is treated as less than any non-NIL value (wildcard
+lower bounds).  T as an element is treated as greater than any non-T
+value (wildcard upper bounds)."
   (declare (optimize (speed 3) (safety 0)))
   (labels ((compare (r1 r2)
              (cond
@@ -458,13 +475,19 @@ queries).  T as an element is treated as greater than any non-T value
                                    (compare (cdr r1) (cdr r2))
                                    nil))
                     ((eq e2 t) t)
-                    ;; same-type: number vs number (most common for E, TX)
+                    ;; fast path: both integers (E, AID, TX positions)
+                    ((and (integerp e1) (integerp e2))
+                     (cond
+                       ((fast-< e1 e2) t)
+                       ((fast-< e2 e1) nil)
+                       (t (compare (cdr r1) (cdr r2)))))
+                    ;; number vs number (floats, bignums)
                     ((and (numberp e1) (numberp e2))
                      (cond
                        ((< e1 e2) t)
                        ((> e1 e2) nil)
                        (t (compare (cdr r1) (cdr r2)))))
-                    ;; symbol vs symbol (attribute names)
+                    ;; symbol vs symbol (unregistered attributes)
                     ((and (symbolp e1) (symbolp e2))
                      (let ((s1 (symbol-name e1))
                            (s2 (symbol-name e2)))
@@ -478,9 +501,7 @@ queries).  T as an element is treated as greater than any non-T value
                        ((string< e1 e2) t)
                        ((string> e1 e2) nil)
                        (t (compare (cdr r1) (cdr r2)))))
-                    ;; mixed types: order by type rank to avoid
-                    ;; princ-to-string allocation.  Numbers < symbols
-                    ;; < strings < other.
+                    ;; mixed types: order by type rank
                     (t
                      (let ((rank1 (type-rank e1))
                            (rank2 (type-rank e2)))
@@ -501,9 +522,26 @@ without allocating strings."
     (t 3)))
 
 (defun key-equal-p (k1 k2)
-  "Return T if keys K1 and K2 are equal."
+  "Return T if keys K1 and K2 are equal.
+Optimized: compares fixnum positions with EQL (fast) and only uses
+EQUALP for the value position."
   (declare (optimize (speed 3) (safety 0)))
-  (equalp k1 k2))
+  (labels ((eq-keys (r1 r2)
+             (cond
+               ((and (null r1) (null r2)) t)
+               ((or (null r1) (null r2)) nil)
+               (t
+                (let ((e1 (car r1)) (e2 (car r2)))
+                  (cond
+                    ((and (integerp e1) (integerp e2))
+                     (and (fast-= e1 e2) (eq-keys (cdr r1) (cdr r2))))
+                    ((and (symbolp e1) (symbolp e2))
+                     (and (eq e1 e2) (eq-keys (cdr r1) (cdr r2))))
+                    ((and (stringp e1) (stringp e2))
+                     (and (string= e1 e2) (eq-keys (cdr r1) (cdr r2))))
+                    (t
+                     (and (equalp e1 e2) (eq-keys (cdr r1) (cdr r2))))))))))
+    (eq-keys k1 k2)))
 
 (defun key-less-p-or-equal (k1 k2)
   "Return T if K1 <= K2."

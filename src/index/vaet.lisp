@@ -49,15 +49,16 @@ uses the B-tree's bulk-insert path."
   "Search INDEX for datoms whose value (entity ref) is V, and
 optionally matching attribute A and entity E."
   (let* ((tree (vaet-tree index))
+         (aid (when a (kairos/datom:attr-id-or-self a)))
          (min-key (if a
                       (if e
-                          (list v a e nil)
-                          (list v a nil nil))
+                          (list v aid e nil)
+                          (list v aid nil nil))
                       (list v nil nil nil)))
          (max-key (if a
                       (if e
-                          (list v a e t)
-                          (list v a t t))
+                          (list v aid e t)
+                          (list v aid t t))
                       (list v t t t)))
          (pairs (kairos/storage/btree:btree-range tree min-key max-key)))
     (mapcar #'cdr pairs)))

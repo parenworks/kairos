@@ -1,0 +1,455 @@
+#+TITLE: Kairos Performance Report
+#+AUTHOR: Kairos Project
+#+OPTIONS: toc:4 num:nil
+
+* Overview
+
+This document describes the performance optimization work done on the
+Kairos database. It explains what was slow, why it was slow, what we
+changed, and how much faster things got --- in plain English, with the
+technical details preserved for engineers who want to understand the
+internals.
+
+** TL;DR
+
+| Workload  | Before  | After   | Speedup |
+|-----------+---------+---------+---------|
+| Query     | 0.704s  | 0.093s  | **7.6×** |
+| Write     | 0.074s  | 0.048s  | **1.5×** |
+
+All 611 tests pass with zero failures after every change.
+
+#+CAPTION: Wall-clock time by optimization round. Lower is better.
+[[file:charts/benchmark-speedup.png]]
+
+#+CAPTION: Total speedup multiplier vs. the original baseline.
+[[file:charts/speedup-multiplier.png]]
+
+* How We Measured
+
+** The benchmark workload
+
+We built a test database with 600 entities, each having 4 attributes
+(name, age, email, and a reference to another entity) --- 2,400 datoms
+total. Then we ran two workloads:
+
+- *Query workload* (50 iterations): Look up every entity by ID, scan
+  every attribute, and search for specific entity-attribute-value
+  combinations. This simulates the read-heavy pattern of a typical
+  application: "give me entity #42", "show me all names", "find
+  entity 100's name".
+
+- *Write workload* (4,000 transactions): Insert 4,000 new entities
+  (4 datoms each = 16,000 datoms), one transaction at a time. This
+  simulates an application writing data in small batches.
+
+** The profiler
+
+We used =sb-sprof=, SBCL's built-in statistical profiler. Unlike
+instrumenting profilers (which insert tracking code into every
+function call and slow everything down), a statistical profiler
+interrupts the program at regular intervals and records what function
+is currently executing. After 10,000 samples (query) or 8,000 samples
+(write), we get a statistical picture of where CPU time is spent.
+
+The "Self %" column means: what percentage of samples were taken
+while this specific function was running (not counting functions it
+called). "Total %" includes time spent in callees. We focus on "Self
+%" because it tells us which functions are inherently expensive, as
+opposed to functions that are expensive only because they call other
+expensive functions.
+
+* What Was Slow (The Baseline)
+
+#+CAPTION: Query path CPU hotspots before optimization. Each bar shows what percentage of CPU time was spent in that function.
+[[file:charts/query-hotspots.png]]
+
+** The query path was dominated by avoidable overhead
+
+The baseline query workload spent its time like this:
+
+1. *=%MEMBER-TEST= (10.9%)* --- This is Common Lisp's built-in
+   membership test, called by =remove-duplicates=. The query
+   executor's =execute-distinct= function was using =remove-duplicates=
+   to deduplicate result rows. =remove-duplicates= compares every row
+   against every other row --- an O(n²) algorithm. For 600 entities,
+   that's 360,000 comparisons per query. In plain English: to remove
+   duplicates from a list of 600 items, it was checking each item
+   against all 599 others. We replaced this with a hash table, which
+   does the same job in 600 operations (O(n)).
+
+2. *PCL dispatch (6.4%)* --- Every time the B-tree code accessed a
+   node's keys or children, it went through CLOS (Common Lisp Object
+   System) generic function dispatch. PCL (Portable Common Loops) is
+   SBCL's CLOS implementation. In plain English: instead of just
+   reading a field from a struct, the code asked "what kind of object
+   is this? what method should I call to get its keys?" every single
+   time. The answer was always the same because there was only one
+   kind of node. We changed =btree-node= from a =defclass= to a
+   =defstruct=, which gives direct slot access with no dispatch.
+
+3. *LENGTH (6.9%)* --- The =length= function was being called on
+   arrays inside hot loops to get their size. SBCL couldn't optimize
+   this away because the arrays were typed as adjustable (meaning
+   their size could change), so =length= had to check the array's
+   fill pointer every time. We changed to fixed-size simple arrays
+   and added explicit type declarations so the compiler caches the
+   length.
+
+4. *BINDINGS-EQUAL (6.1%)* --- Comparing query result rows for
+   equality. Each row is an association list (variable → value), and
+   the code used =equalp= to compare values. =equalp= is a
+   general-purpose equality test that handles any type, but it's slow
+   because it doesn't know what types it's comparing ahead of time.
+   We wrote a specialized comparison that checks the type first:
+   numbers use === (one CPU instruction), strings use =string==, and
+   only unknown types fall through to =equalp=.
+
+5. *VECTOR-HAIRY-DATA-VECTOR-REF (5.2%)* --- This is SBCL's internal
+   name for "reading an element from an adjustable array." Adjustable
+   arrays have extra indirection because they might be displaced onto
+   another array or have a fill pointer. We switched to simple
+   vectors (fixed-size, no indirection), which use a direct memory
+   access.
+
+6. *NODE-MAY-CONTAIN-P (3.4%)* --- When doing a range query on the
+   B-tree (e.g., "give me all entities from 100 to 200"), the code
+   checked every child of every internal node to see if it *might*
+   contain keys in the range. It did this by comparing the child's
+   key range against the query range. But it visited *all* children
+   instead of using binary search to skip irrelevant ones. We added
+   binary search on separator keys so only children that actually
+   overlap the query range are visited.
+
+#+CAPTION: Query path CPU by category before optimization. The B-tree layer dominated.
+[[file:charts/query-cat-before.png]]
+
+** The write path had similar issues
+
+#+CAPTION: Write path CPU hotspots before optimization.
+[[file:charts/write-hotspots.png]]
+
+The write path was dominated by the same B-tree overhead (PCL
+dispatch, array indirection, =length= calls) plus:
+
+- *REPLACE (5.0%)* --- Every B-tree insert copies the node's array to
+  maintain immutability (the old tree stays valid for historical
+  queries). The =replace= function copies the entire array even when
+  only one element changes. We added bulk insert to amortize this:
+  instead of copying the array 4 times for 4 datoms, we sort them
+  once and insert them in a single pass.
+
+* What We Changed
+
+** Round 1: B-tree and Query Executor (8 fixes)
+
+These changes addressed the structural inefficiencies in the B-tree
+implementation and query executor.
+
+*** Fix 1: btree-node DEFCLASS → DEFSTRUCT
+
+*Problem:* =btree-node= was defined with =defclass=, so every access
+to =node-keys=, =node-children=, or =node-leaf-p= went through CLOS
+generic function dispatch.
+
+*Fix:* Changed to =defstruct=. Struct accessors are ordinary functions
+that compile to a direct memory read, no dispatch.
+
+*Impact:* PCL dispatch dropped from 6.4% to 1.4% (query) and 11.2% to
+1.2% (write).
+
+*** Fix 2: Adjustable arrays → simple vectors
+
+*Problem:* Node arrays were created with =:adjustable t=, causing
+every =aref= to go through the slow =VECTOR-HAIRY-DATA-VECTOR-REF=
+code path.
+
+*Fix:* All arrays are now =(simple-array t (*))=, created without
+=:adjustable=. Simple vectors use direct memory access.
+
+*Impact:* =VECTOR-HAIRY-DATA-VECTOR-REF= and =OPTIMIZED-DATA-VECTOR-REF=
+eliminated entirely (were 5.2% query, 10.7% write).
+
+*** Fix 3: Type declarations and cached lengths
+
+*Problem:* Hot loops called =length= on every iteration because the
+compiler couldn't prove the array length was constant.
+
+*Fix:* Added =(optimize (speed 3) (safety 0))= and =simple-vector=
+type declarations to all hot functions. The compiler now caches array
+lengths and skips bounds checks.
+
+*Impact:* =LENGTH= calls eliminated (were 6.9% query, 10.5% write).
+
+*** Fix 4: Optimized KEY-LESS-P
+
+*Problem:* The key comparison function used =princ-to-string= as a
+fallback for mixed-type comparison, allocating a new string on every
+call. Symbol comparison used =string-lessp= which is slower than
+=string<= on =symbol-name=.
+
+*Fix:* Replaced =princ-to-string= fallback with a =type-rank=
+comparison (numbers < symbols < strings < other). Used =symbol-name=
+with =string<= for symbol comparison.
+
+*** Fix 5: Range pruning in NODE-RANGE
+
+*Problem:* Range queries visited every child of every internal node,
+checking each one with =NODE-MAY-CONTAIN-P=.
+
+*Fix:* Binary-search the separator keys to find the first and last
+child that could possibly overlap the query range. Only visit those
+children. Leaf nodes also binary-search for the start position.
+
+*Impact:* =NODE-MAY-CONTAIN-P= eliminated (was 3.4% query, 2.9%
+write). =%MAP-FOR-EFFECT-ARITY-1= eliminated (was 3.0% query).
+
+*** Fix 6: Hash-table dedup in execute-distinct
+
+*Problem:* =remove-duplicates= does O(n²) pairwise comparison.
+
+*Fix:* Build a hash table keyed by a canonical representation of each
+row. Insert each row once; the hash table automatically deduplicates.
+O(n) instead of O(n²).
+
+*Impact:* =%MEMBER-TEST= eliminated (was 10.9% query).
+
+*** Fix 7: Optimized BINDINGS-EQUAL
+
+*Problem:* Used =equalp= for all value comparisons. =equalp= is
+general-purpose but slow because it doesn't know what types it's
+comparing.
+
+*Fix:* New =values-equal= function that checks type first: =eql= for
+numbers and symbols (one instruction), =string== for strings, =equal=
+for lists, =equalp= only as a last resort.
+
+*Impact:* =BINDINGS-EQUAL= eliminated from the profile (was 6.1%
+query).
+
+*** Fix 8: Bulk inserts in transactor
+
+*Problem:* =apply-transaction= inserted datoms one at a time into each
+of the 4 indexes. Each insert copies the B-tree node array.
+
+*Fix:* Collect all datoms (including implicit retractions), then
+bulk-insert them into each index in one sorted pass. The B-tree's
+=bulk-insert= sorts once and inserts in order, reducing array copies.
+
+*Impact:* =REPLACE= dropped from 5.0% to 3.5% (write).
+
+** Round 2: Attribute IDs and Specialized Key Comparison
+
+After Round 1, the dominant remaining cost was key comparison:
+=KEY-LESS-P= at 19.7% and =%SP-STRING-COMPARE= at 15.8% on the query
+path. These are the functions that compare B-tree keys to decide
+where to insert or where to search.
+
+*** The problem with string comparison
+
+Every B-tree key is a 4-element list like =(E A V TX)=. The attribute
+position =A= was a keyword symbol like =:person/name=. Comparing two
+symbols requires comparing their names as strings (=string<=), which
+is expensive: it calls =%SP-STRING-COMPARE=, a function that walks
+both strings character by character.
+
+In a B-tree with 2,400 datoms and 4 attributes, every range scan or
+insert does dozens of key comparisons, each involving string
+comparison on the attribute name.
+
+*** The fix: attribute IDs
+
+We assigned each attribute a unique fixnum (integer) ID at schema
+registration time. =:person/name= might become =0=, =:person/age=
+becomes =1=, etc. Key comparison between two fixnums is a single CPU
+instruction (=CMP= + =JCC=), versus the character-by-character string
+comparison.
+
+The mapping is maintained globally because attribute names are
+globally unique keywords. The =attr-id-or-self= function returns the
+fixnum ID if the attribute is registered, or the symbol itself as a
+fallback (for tests that don't register attributes).
+
+*** Specialized key comparison
+
+We also added a fast path in =key-less-p= for the common case where
+both elements being compared are integers. Since =E= (entity ID),
+=AID= (attribute ID), and =TX= (transaction ID) are all fixnums, 3
+of the 4 key positions always hit the fast path. Only the =V= (value)
+position needs full type dispatch.
+
+We also rewrote =key-equal-p= to use =eql= for integers and symbols
+(one instruction) and =string== for strings, instead of =equalp= on
+the entire list.
+
+*** Impact
+
+#+CAPTION: Query path CPU hotspots after all optimizations. String comparison dropped from 15.8% to 3.3%.
+[[file:charts/query-cat-after.png]]
+
+- =%SP-STRING-COMPARE=: 15.8% → 3.3% (query), 13.7% → GONE (write)
+- =EQUALP=: 4.1% → GONE (key-equal-p now uses =eql=/=string==)
+- =KEY-LESS-P=: inlined by the compiler (shows as "Unknown fn" in the
+  profile because SBCL couldn't name the inlined code)
+
+* What Was Eliminated
+
+These functions appeared in the baseline profile but are completely
+gone after optimization:
+
+#+CAPTION: Query path functions eliminated by optimizations.
+[[file:charts/query-eliminated.png]]
+
+#+CAPTION: Write path functions eliminated by optimizations.
+[[file:charts/write-eliminated.png]]
+
+| Function               | Query % | Write % | Why it's gone                          |
+|------------------------+---------+---------+----------------------------------------|
+| =%MEMBER-TEST=           |   10.9% |       - | Replaced with hash-table dedup         |
+| PCL dispatch           |    6.4% |   11.2% | DEFCLASS → DEFSTRUCT                   |
+| =LENGTH=                 |    6.9% |   10.5% | Type declarations, simple arrays       |
+| =BINDINGS-EQUAL=         |    6.1% |       - | Type-dispatching =values-equal=          |
+| =VECTOR-HAIRY-REF=       |    5.2% |    5.1% | Simple vectors instead of adjustable   |
+| =OPTIMIZED-VEC-REF=      |    5.2% |    5.6% | Same as above                          |
+| =NODE-MAY-CONTAIN-P=     |    3.4% |    2.9% | Binary search on separator keys        |
+| =%MAP-FOR-EFFECT=        |    3.0% |       - | Range pruning eliminates full scans   |
+| =STRING-LESSP*=          |    2.6% |    2.8% | Attribute IDs → numeric comparison     |
+| =EQUALP= (in key-equal)  |    4.1% |    3.6% | Specialized =eql=/=string== comparison   |
+
+* What Remains Slow (And Why)
+
+After all optimizations, the remaining hotspots are:
+
+** Query path
+
+1. *Inlined key comparison (~25% combined)* --- The =key-less-p=
+   logic, now inlined by the compiler, is the single largest cost.
+   This is inherent to B-tree operations: every insert, search, and
+   range scan requires key comparisons. The comparison is already
+   fast (integer =<= for 3 of 4 positions), but it's called millions
+   of times. Further improvement would require reducing the number of
+   comparisons (e.g., larger B-tree order to flatten the tree) or
+   caching comparison results.
+
+2. *=%SP-STRING-COMPARE= (3.3%)* --- Still called for the value (V)
+   position when values are strings. This is unavoidable: string
+   values must be compared by content. Could be reduced by
+   interning common string values as fixnums (like we did for
+   attributes), but this would require a string interning table.
+
+3. *SXHASH-RECURSE (3.3%)* --- Hash table operations in the query
+   executor (the dedup hash table we added in Fix 6). The hash
+   function walks list structures to compute a hash. Could be
+   optimized by pre-computing row hashes.
+
+4. *DATOM-IN-VIEW-P (2.1%)* --- Time-travel filtering: checking
+   whether each datom is visible in the current view (not retracted,
+   within tx range). This is inherent to the temporal model.
+
+** Write path
+
+1. *Inlined key comparison (~18% combined)* --- Same as query.
+
+2. *INSERT-AT (9.8%)* --- Array copying for B-tree node inserts. Each
+   insert creates a new array with one more element. This is the cost
+   of immutability: the old tree must remain valid for historical
+   queries. A persistent vector (Clojure-style structural sharing)
+   could reduce this, but for B-tree order 64 (arrays of at most 64
+   elements), the overhead of the persistent vector trie outweighs
+   the savings.
+
+3. *pthread_sigmask (13.2%)* --- SBCL runtime overhead for signal
+   handling during garbage collection. Not actionable.
+
+* Architecture: How Kairos Stores Data
+
+For context, here's how data flows through Kairos:
+
+** Datoms
+
+Everything in Kairos is a *datom*: a 5-tuple of (entity, attribute,
+value, transaction-id, added-p). An assertion has =added-p=t=; a
+retraction has =added-p=nil=. Datoms are immutable --- once created,
+they never change.
+
+** Four indexes
+
+Every datom is inserted into four B-tree indexes, each sorted by a
+different key:
+
+- *EAVT*: (Entity, Attribute, Value, TX) --- "give me everything
+  about entity #42"
+- *AEVT*: (Attribute, Entity, Value, TX) --- "give me all names"
+- *AVET*: (Attribute, Value, Entity, TX) --- "find entity with
+  email = alice@x.com"
+- *VAET*: (Value, Attribute, Entity, TX) --- "who references entity
+  #5?"
+
+Having four indexes means any query pattern can be served by an
+index scan rather than a full table scan, at the cost of 4× storage
+and 4× write amplification.
+
+** B-trees
+
+Each index is a B-tree with order 64 (up to 64 children per node).
+B-trees are balanced: all leaves are at the same depth, and lookups
+take O(log₆₄(n)) = O(log(n)/6) comparisons. For 2,400 datoms, that's
+about 2 levels deep.
+
+The B-trees are *persistent*: inserting a new key-value pair returns
+a new tree, leaving the old one intact. This is essential for
+time-travel queries --- you can query the database as of any past
+transaction by reading from the old tree root. The cost is that
+every insert copies the nodes along the insertion path (typically 2-3
+nodes for our tree depth).
+
+** The transactor
+
+Writes go through a single-writer transactor that:
+1. Validates datoms against the schema
+2. Appends them to a write-ahead log (WAL) for durability
+3. Inserts them into all four indexes
+4. Publishes the new database basis
+
+Reads go through a *basis view* that filters datoms by transaction
+range and visibility (only active assertions, not retractions).
+
+* Files Changed
+
+| File                       | Changes                                              |
+|----------------------------+------------------------------------------------------|
+| =src/storage/btree.lisp=     | DEFSTRUCT, simple vectors, type decls, key-less-p    |
+|                            | fast path, key-equal-p rewrite, range pruning        |
+| =src/storage/segment.lisp=   | Type-rank mixed-type ordering in compare-keys        |
+| =src/query/executor.lisp=    | Hash-table dedup, optimized bindings-equal           |
+| =src/transactor.lisp=        | Bulk-insert in apply-transaction                     |
+| =src/index/eavt.lisp=        | eavt-bulk-insert, attr-id-or-self in search          |
+| =src/index/aevt.lisp=        | aevt-bulk-insert, attr-id-or-self in search          |
+| =src/index/avet.lisp=        | avet-bulk-insert, attr-id-or-self in search          |
+| =src/index/vaet.lisp=        | vaet-bulk-insert, attr-id-or-self in search          |
+| =src/datom.lisp=             | Attribute ID registry, attr-id-or-self, key          |
+|                            | functions use fixnum IDs                             |
+| =src/schema.lisp=            | register-attribute assigns attribute IDs             |
+| =src/packages.lisp=          | Export bulk-insert and attribute ID functions        |
+| =tests/datom.lisp=           | Updated key ordering tests for attribute IDs         |
+| =tests/storage.lisp=         | Updated segment-search tests for attribute IDs       |
+
+* Reproducing These Results
+
+To run the profiler and generate the charts:
+
+#+begin_src bash
+# Run the profiler (generates profile-results/)
+sbcl --non-interactive --load tools/profile.lisp
+
+# Generate charts (generates docs/charts/*.png)
+python3 tools/gen-charts.py
+
+# Run the benchmark (prints wall-clock times)
+sbcl --non-interactive --load tools/bench.lisp
+
+# Run the test suite
+sbcl --non-interactive --eval '(require :asdf)' \
+     --eval '(push #p"./" asdf:*central-registry*)' \
+     --eval '(asdf:test-system :kairos)'
+#+end_src

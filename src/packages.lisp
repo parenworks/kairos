@@ -71,7 +71,13 @@ retry share the same code path."))
            #:eavt-key
            #:aevt-key
            #:avet-key
-           #:vaet-key)
+           #:vaet-key
+           #:attribute-id
+           #:attribute-name-for-id
+           #:register-attribute-id
+           #:attr-id-or-self
+           #:*attribute-ids*
+           #:*id-attributes*)
   (:documentation
    "The EAV tuple model.
 

@@ -47,24 +47,24 @@
 ;; ── Sort keys ──
 
 (test eavt-key-ordering
-  "EAVT key is (E A V TX)."
+  "EAVT key is (E A V TX).  A is the attribute ID (fixnum if registered)."
   (let ((d (make-datom 10 :person/name "Alice" 5)))
-    (is (equal (list 10 :person/name "Alice" 5) (eavt-key d)))))
+    (is (equal (list 10 (attr-id-or-self :person/name) "Alice" 5) (eavt-key d)))))
 
 (test aevt-key-ordering
-  "AEVT key is (A E V TX)."
+  "AEVT key is (A E V TX).  A is the attribute ID (fixnum if registered)."
   (let ((d (make-datom 10 :person/name "Alice" 5)))
-    (is (equal (list :person/name 10 "Alice" 5) (aevt-key d)))))
+    (is (equal (list (attr-id-or-self :person/name) 10 "Alice" 5) (aevt-key d)))))
 
 (test avet-key-ordering
-  "AVET key is (A V E TX)."
+  "AVET key is (A V E TX).  A is the attribute ID (fixnum if registered)."
   (let ((d (make-datom 10 :person/name "Alice" 5)))
-    (is (equal (list :person/name "Alice" 10 5) (avet-key d)))))
+    (is (equal (list (attr-id-or-self :person/name) "Alice" 10 5) (avet-key d)))))
 
 (test vaet-key-ordering
-  "VAET key is (V A E TX)."
+  "VAET key is (V A E TX).  A is the attribute ID (fixnum if registered)."
   (let ((d (make-datom 10 :person/employer 20 5)))
-    (is (equal (list 20 :person/employer 10 5) (vaet-key d)))))
+    (is (equal (list 20 (attr-id-or-self :person/employer) 10 5) (vaet-key d)))))
 
 (test datom-key-dispatch
   "DATOM-KEY dispatches on the order keyword."

@@ -159,7 +159,7 @@
                        (kairos/datom:make-datom 5 :a "y")
                        (kairos/datom:make-datom 10 :a "z")))
          (seg (make-segment datoms :key-order :eavt)))
-    (let ((found (segment-search seg (list 5 :a "y" 0))))
+    (let ((found (segment-search seg (list 5 (kairos/datom:attr-id-or-self :a) "y" 0))))
       (is-true found)
       (is (= 5 (kairos/datom:datom-e found))))))
 
@@ -167,7 +167,7 @@
   "SEGMENT-SEARCH returns NIL for a key not in the segment."
   (let ((seg (make-segment (list (kairos/datom:make-datom 1 :a "x"))
                            :key-order :eavt)))
-    (is-false (segment-search seg (list 99 :a "missing" 0)))))
+    (is-false (segment-search seg (list 99 (kairos/datom:attr-id-or-self :a) "missing" 0)))))
 
 (test segment-merge-combines
   "SEGMENT-MERGE combines two segments preserving sort order."
