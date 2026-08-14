@@ -19,6 +19,140 @@ internals.
 
 All 611 tests pass with zero failures after every change.
 
+* Absolute Performance (What Users Care About)
+
+The profiling sections below show *relative* improvements (where CPU
+time was spent before vs. after). But if you're considering using
+Kairos, you want to know: **how fast is it in absolute terms?**
+
+Here are the real numbers, measured on a single machine (SBCL 2.6.7,
+Linux x86-64, no WAL persistence --- pure in-memory operation).
+
+** Read latency: how fast is a single lookup?
+
+#+CAPTION: Latency by query pattern (10,000 entities). Log scale — each gridline is 10×. The first two bars are in microseconds; the rest are in milliseconds.
+[[file:charts/pattern-latency.png]]
+
+| Query pattern                | p50     | p95     | p99     | What it does                          |
+|------------------------------+---------+---------+---------+---------------------------------------|
+| Entity by ID (EAVT index)    | 3 µs    | 3 µs    | 4 µs    | "Give me everything about entity #42" |
+| Value lookup (AVET index)    | 2 µs    | 3 µs    | 3 µs    | "Find entity with email = alice@x.com"|
+| Attribute scan (AEVT, 10K)   | 7.7 ms  | 7.8 ms  | 11.6 ms | "Give me all 10,000 names"            |
+| Datalog: 2-clause join       | 16.0 ms | 20.1 ms | 24.1 ms | "Join names with ages for all people" |
+| Datalog: 3-clause join       | 19.3 ms | 27.1 ms | 27.1 ms | "Join + filter on active status"      |
+
+In plain English:
+
+- *Point lookups* (fetching one entity by ID, or finding an entity by
+  a unique value like email) take **2-4 microseconds**. That's faster
+  than a single memory allocation. At this speed, the bottleneck is
+  the function call overhead, not the database.
+
+- *Full scans* (fetching all 10,000 entities' names) take **8
+  milliseconds**. This is proportional to the result size: the
+  database has to touch every matching datom and build a result list.
+
+- *Datalog queries* (the full query engine with joins) take **16-20
+  milliseconds** for a 2-clause join over 10,000 entities. This
+  includes parsing the query, planning the execution, scanning the
+  index, joining results, and deduplicating.
+
+** Read throughput: how many queries per second?
+
+#+CAPTION: Read throughput (entity lookups per second) at different database sizes.
+[[file:charts/read-scaling.png]]
+
+| Entities | Ops/second  | p50 latency |
+|----------+-------------+-------------|
+|      100 | 1,200,000   | 1 µs        |
+|    1,000 |   436,000   | 2 µs        |
+|   10,000 |   365,000   | 3 µs        |
+|   50,000 |   333,000   | 5 µs        |
+
+The read throughput is **365,000 entity lookups per second** at 10,000
+entities. This drops as the database grows because the B-tree gets
+deeper (more levels to traverse), but the drop is logarithmic: going
+from 100 to 50,000 entities (a 500× increase) only slows down
+individual lookups from 1 µs to 5 µs (a 5× increase).
+
+** Write throughput: how many datoms per second?
+
+#+CAPTION: Write throughput at different database sizes. "Single-txn" = one transaction per entity; "Bulk" = all entities in one transaction.
+[[file:charts/write-scaling.png]]
+
+| Entities | Single-txn (datoms/s) | Bulk (datoms/s) |
+|----------+----------------------+-----------------|
+|      100 |          600,000     |       155,000   |
+|    1,000 |          382,000     |       509,000   |
+|   10,000 |          222,000     |       232,000   |
+|   50,000 |          178,000     |       165,000   |
+
+At 10,000 entities, the database writes **222,000 datoms per second**
+(one transaction per entity, 6 datoms each). Bulk writes (all entities
+in a single transaction) are comparable at scale, but faster at small
+sizes because the B-tree bulk-insert path sorts once instead of
+inserting one-at-a-time.
+
+Write throughput drops with scale because each insert copies the
+B-tree nodes along the insertion path (for persistence --- the old
+tree stays valid for time-travel queries). At 50,000 entities, the
+tree is ~3 levels deep, so each insert copies 3 nodes.
+
+** Latency scaling: how does it grow?
+
+#+CAPTION: Entity lookup latency (p50/p95/p99) vs. database size. The B-tree has order 64, so depth = log₆₄(n). The near-flat line shows logarithmic scaling.
+[[file:charts/latency-scaling.png]]
+
+| Entities | p50  | p95  | p99  | B-tree depth |
+|----------+------+------+------+--------------|
+|      100 | 1 µs | 2 µs | 2 µs | 1 level      |
+|    1,000 | 2 µs | 2 µs | 3 µs | 2 levels     |
+|   10,000 | 3 µs | 4 µs | 4 µs | 2 levels     |
+|   50,000 | 5 µs | 5 µs | 6 µs | 3 levels     |
+
+The B-tree has order 64 (up to 64 children per node), so the tree
+depth is log₆₄(n):
+
+- 100 entities: 1 level (all in one node)
+- 1,000 entities: 2 levels
+- 10,000 entities: 2 levels
+- 50,000 entities: 3 levels
+- 1,000,000 entities: 3 levels (64³ = 262,144 capacity per leaf)
+- 16,000,000 entities: 4 levels
+
+Each level adds ~1-2 µs of latency (one B-tree node traversal +
+binary search). This is why the latency curve is nearly flat: you need
+to 64× the data to add one more level.
+
+** Combined throughput overview
+
+#+CAPTION: Write and read throughput at different database sizes.
+[[file:charts/throughput-overview.png]]
+
+** What these numbers mean
+
+For a typical web application:
+
+- *Fetching a user profile* (entity by ID): **3 µs**. You could serve
+  300,000 profile requests per second from a single thread.
+
+- *Looking up a user by email* (AVET index): **2 µs**. Authentication
+  lookups are essentially free.
+
+- *Listing all users* (10K, attribute scan): **8 ms**. Fast enough for
+  an admin dashboard; you'd want pagination for larger datasets.
+
+- *Writing a new user* (6 datoms, single transaction): **27 µs** at
+  10K entities. You could register 37,000 users per second.
+
+- *Complex Datalog query* (2-clause join over 10K entities): **16 ms**.
+  Suitable for real-time queries in an interactive application.
+
+These are single-threaded, in-memory numbers. Real-world performance
+with WAL persistence (disk I/O) will be lower, but the in-memory
+index operations dominate --- the WAL append is a sequential write
+that runs concurrently with index updates.
+
 #+CAPTION: Wall-clock time by optimization round. Lower is better.
 [[file:charts/benchmark-speedup.png]]
 
@@ -436,19 +570,22 @@ range and visibility (only active assertions, not retractions).
 
 * Reproducing These Results
 
-To run the profiler and generate the charts:
+To run the profiler, benchmark, and generate charts:
 
 #+begin_src bash
-# Run the profiler (generates profile-results/)
+# Run the profiler (generates profile-results/ with CPU hotspots)
 sbcl --non-interactive --load tools/profile.lisp
 
-# Generate charts (generates docs/charts/*.png)
+# Run the benchmark (prints throughput, latency, scaling data)
+sbcl --non-interactive --load tools/benchmark.lisp
+
+# Generate profiling charts (generates docs/charts/*.png)
 python3 tools/gen-charts.py
 
-# Run the benchmark (prints wall-clock times)
-sbcl --non-interactive --load tools/bench.lisp
+# Generate performance charts (throughput, latency, scaling)
+python3 tools/gen-perf-charts.py
 
-# Run the test suite
+# Run the test suite (611 checks)
 sbcl --non-interactive --eval '(require :asdf)' \
      --eval '(push #p"./" asdf:*central-registry*)' \
      --eval '(asdf:test-system :kairos)'
