@@ -16,6 +16,7 @@ architectural layer:
 - =kairos/schema= :: attribute and schema definitions
 - =kairos/conditions= :: error conditions and restarts
 - =kairos/cache= :: LRU segment cache
+- =kairos/crypto= :: AES-256-CTR + HMAC-SHA256 authenticated encryption
 - =kairos/storage/block= :: content-addressed block store
 - =kairos/storage/segment= :: immutable index segments
 - =kairos/storage/wal= :: write-ahead log
@@ -26,6 +27,8 @@ architectural layer:
 - =kairos/index/vaet= :: VAET index (reverse refs)
 - =kairos/transactor= :: single-writer transaction engine
 - =kairos/peer= :: in-process reader with cache
+- =kairos/wire= :: TLS wire protocol with authentication
+- =kairos/checkpoint= :: WAL compaction via checkpointing
 - =kairos/query/parser= :: Datalog query parser
 - =kairos/query/rules= :: rule storage and expansion
 - =kairos/query/compiler= :: Datalog to join plan
@@ -454,6 +457,114 @@ Magic number identifying a Kairos backup file.
 
 Backup format version.
 
+* Package =kairos/blob=
+
+** Functions
+*** =blob-exists-p=
+
+: (blob-exists-p block-store blob-ref)
+
+Return T if the blob referenced by BLOB-REF exists in BLOCK-STORE.
+*** =blob-ref-block-id=
+
+: (blob-ref-block-id instance)
+
+Return the BLOCK-ID (SHA-256 content address) of BLOB-REF.
+*** =blob-ref-from-hex=
+
+: (blob-ref-from-hex hex-string &key size mime-type)
+
+Construct a BLOB-REF from a hex string (as stored in the database).
+SIZE and MIME-TYPE are optional metadata.  The block-id is reconstructed
+from the hex string.
+*** =blob-ref-hex=
+
+: (blob-ref-hex instance)
+
+Return the hex string representation of BLOB-REF's block-id hash.
+*** =blob-ref-mime-type=
+
+: (blob-ref-mime-type instance)
+
+Return the MIME type string of BLOB-REF, or NIL if not set.
+*** =blob-ref-size=
+
+: (blob-ref-size instance)
+
+Return the size in bytes of the blob referenced by BLOB-REF.
+*** =delete-blob=
+
+: (delete-blob block-store blob-ref)
+
+Delete the blob referenced by BLOB-REF from BLOCK-STORE.
+Returns T if the blob was deleted, NIL if it was not found.
+*** =make-blob-attribute=
+
+: (make-blob-attribute name &key cardinality indexed doc)
+
+Create an ATTRIBUTE suitable for storing blob references.
+NAME is the attribute name (e.g., :file/content-hash).
+CARDINALITY defaults to :db.card/one.
+INDEXED defaults to T (so you can look up entities by blob hash).
+DOC is the attribute documentation string.
+*** =retrieve-blob=
+
+: (retrieve-blob block-store blob-ref)
+
+Retrieve the binary data for BLOB-REF from BLOCK-STORE.
+Returns the octet vector, or NIL if the block is not found.
+*** =retrieve-blob-verified=
+
+: (retrieve-blob-verified block-store blob-ref)
+
+Retrieve and verify the binary data for BLOB-REF from BLOCK-STORE.
+Like RETRIEVE-BLOB, but verifies the block's SHA-256 hash on read.
+Signals BLOCK-CORRUPTION if the hash does not match.
+*** =retrieve-blob-via-peer=
+
+: (retrieve-blob-via-peer peer blob-ref)
+
+Retrieve the binary data for BLOB-REF through PEER's cache.
+Uses PEER-FETCH-BLOCK to check the peer's LRU cache first, falling
+back to the peer's block store on a cache miss.
+*** =store-blob=
+
+: (store-blob block-store data &key mime-type)
+
+Store binary DATA (an octet vector) in BLOCK-STORE and return a BLOB-REF.
+MIME-TYPE is an optional content type string (e.g., "image/png").
+
+The data is content-addressed via SHA-256 and stored as a block.  The
+returned BLOB-REF contains the block-id, size, mime-type, and hex
+string.  Store the hex string as a datom value to reference the blob
+from the database.
+*** =store-blob-and-transact=
+
+: (store-blob-and-transact transactor block-store data &key entity-id attribute mime-type)
+
+Store DATA as a blob and transact a datom referencing it.
+Stores the blob in BLOCK-STORE, then transacts a datom on TRANSACTOR
+with ENTITY-ID, ATTRIBUTE, and the blob's hex string as the value.
+Returns the BLOB-REF.
+
+** Structures
+*** =blob-ref=
+
+: (make-blob-ref &key ((:block-id block-id) nil) ((:size size) 0) ((:mime-type mime-type) nil) ((:hex hex) nil))
+
+A reference to a binary blob stored in a block store.
+SLOTS:
+  block-id  - The BLOCK-ID (SHA-256 content address) of the blob.
+  size      - Size of the blob in bytes.
+  mime-type - MIME type of the blob (e.g., "image/png"), or NIL.
+  hex       - Hex string representation of the block-id hash.
+
+** Constants
+*** =+blob-hash-type+=
+
+Schema type for blob reference attributes.  Blob hashes are stored
+as hex strings, which is the natural representation for datom values.
+
 * Package =kairos/cache=
 
 ** Classes
@@ -542,6 +653,130 @@ Create a new LRU cache with the given CAPACITY (default 1024 entries).
 Reset hit and miss counters to zero.
 
 Thread-safe: acquires the cache's internal mutex.
+
+* Package =kairos/checkpoint=
+
+** Functions
+*** =checkpoint-and-truncate=
+
+: (checkpoint-and-truncate transactor &key (path nil path-supplied-p))
+
+Create a checkpoint and truncate the WAL in one operation.
+Returns (VALUES checkpoint-tx-id records-kept records-removed).
+*** =checkpoint-datoms=
+
+: (checkpoint-datoms instance)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =checkpoint-exists-p=
+
+: (checkpoint-exists-p wal-path)
+
+Return T if a checkpoint file exists for the WAL at WAL-PATH.
+*** =checkpoint-p=
+
+: (checkpoint-p object)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =checkpoint-path=
+
+: (checkpoint-path wal-path)
+
+Derive the checkpoint file path from the WAL path.
+The checkpoint file sits next to the WAL with a .ckpt suffix.
+*** =checkpoint-schema=
+
+: (checkpoint-schema instance)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =checkpoint-tx-id=
+
+: (checkpoint-tx-id instance)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =create-checkpoint=
+
+: (create-checkpoint transactor &key (path nil path-supplied-p))
+
+Create a checkpoint of TRANSACTOR's current basis.
+Writes all datoms from the EAVT index (which contains all datoms) plus
+the schema to a checkpoint file.  Returns the checkpoint's tx-id.
+
+PATH overrides the default checkpoint path (derived from the WAL path).
+If the transactor has no WAL, PATH must be supplied.
+*** =load-checkpoint=
+
+: (load-checkpoint path)
+
+Load a checkpoint from PATH.
+Returns a CHECKPOINT struct with tx-id, datoms, and schema, or NIL if
+the file does not exist or is invalid.
+*** =make-transactor-with-checkpoint=
+
+: (make-transactor-with-checkpoint wal-path &key encryption-key schema)
+
+Create a transactor that recovers from a checkpoint (if any) before
+replaying the WAL.  This is the recommended way to create a transactor
+for a database that may have been checkpointed.
+
+If a checkpoint exists at (checkpoint-path WAL-PATH), the basis is
+loaded from it and only WAL records with tx-id > checkpoint-tx-id are
+replayed.  If no checkpoint exists, all WAL records are replayed from
+scratch (same as MAKE-TRANSACTOR).
+
+SCHEMA (if provided) overrides the checkpoint's schema.
+*** =maybe-rotate-wal=
+
+: (maybe-rotate-wal transactor &key (max-size *default-max-wal-size*))
+
+Check if the WAL exceeds MAX-SIZE bytes; if so, checkpoint and truncate.
+Returns T if rotation occurred, NIL otherwise.
+*** =recover-from-checkpoint=
+
+: (recover-from-checkpoint wal-path &key encryption-key schema)
+
+Recover a basis from a checkpoint (if any) and WAL replay.
+Returns (VALUES basis wal) where basis is the recovered database basis
+and wal is an open WAL ready for appending.
+
+If a checkpoint exists at (checkpoint-path WAL-PATH), the basis is
+loaded from it and only WAL records with tx-id > checkpoint-tx-id are
+replayed.  If no checkpoint exists, all WAL records are replayed from
+scratch.
+
+SCHEMA (if provided) overrides the checkpoint's schema; otherwise the
+checkpoint's schema is used (or an empty schema if no checkpoint).
+*** =truncate-wal=
+
+: (truncate-wal wal checkpoint-tx-id)
+
+Truncate WAL records with tx-id <= CHECKPOINT-TX-ID.
+Rewrites the WAL file keeping only records with tx-id > CHECKPOINT-TX-ID.
+The WAL must be closed before calling this function.
+*** =wal-size=
+
+: (wal-size wal)
+
+Return the current WAL file size in bytes.
+
+** Structures
+*** =checkpoint=
+
+: (make-checkpoint &key ((:tx-id tx-id) 0) ((:datoms datoms) (vector)) ((:schema schema) nil))
+
+A loaded checkpoint: the basis at a specific tx-id.
+TX-ID is the transaction id at which the checkpoint was taken.
+DATOMS is a vector of all datoms in the basis (from all indexes).
+SCHEMA is the schema at the checkpoint point.
+
+** Variables
+*** =*default-checkpoint-suffix*=
+
+Suffix appended to the WAL path to derive the checkpoint path.
+*** =*default-max-wal-size*=
+
+Default maximum WAL size in bytes before automatic checkpoint+truncate.
+64 MB by default.
 
 * Package =kairos/compact=
 
@@ -802,6 +1037,183 @@ restart.  If REGISTER-THUNK is supplied, invoking the restart calls it
 to define the attribute.  If no thunk is supplied the restart signals
 an error.
 
+* Package =kairos/crypto=
+
+** Classes
+*** =auth-provider=
+
+Authentication provider mapping token IDs to secrets and roles.
+Use ADD-TOKEN to register credentials, AUTHENTICATE to verify them,
+and TOKEN-ROLE / ROLE-ALLOWS-P for authorization checks.
+*** =auth-token=
+
+An authentication token mapping an identity to a
+secret and a role.
+*** =encryption-key=
+
+Pair of AES-256 and HMAC-SHA256 keys for authenticated encryption.
+Create with DERIVE-KEYS, MAKE-ENCRYPTION-KEY-FROM-FILE, or
+MAKE-ENCRYPTION-KEY-FROM-ENV.
+
+** Conditions
+*** =crypto-error=
+
+Base condition for cryptographic errors.
+*** =decryption-failed=
+
+Raised when ciphertext cannot be decrypted or
+verified.  This may indicate corruption, tampering, or a wrong key.
+
+** Generic functions
+*** =add-token=
+
+: (add-token provider id secret role)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =auth-token-id=
+
+: (auth-token-id object)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =auth-token-role=
+
+: (auth-token-role object)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =auth-token-secret=
+
+: (auth-token-secret object)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =authenticate=
+
+: (authenticate provider id secret)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =decryption-failed-reason=
+
+: (decryption-failed-reason condition)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =encryption-aes-key=
+
+: (encryption-aes-key object)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =encryption-hmac-key=
+
+: (encryption-hmac-key object)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =remove-token=
+
+: (remove-token provider id)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =token-role=
+
+: (token-role provider id)
+
+/Undocumented: this exported symbol needs a docstring./
+
+** Functions
+*** =constant-time-equal=
+
+: (constant-time-equal a b)
+
+Compare two byte vectors in constant time to prevent timing attacks.
+Returns T if they are equal, NIL otherwise.
+
+Uses OR-accumulation of XOR differences: each byte pair is XORed
+(revealing differences), then ORed into an accumulator.  Unlike
+XOR-accumulation, OR-accumulation is a correct comparison: if any
+bytes differ, the OR accumulator will have non-zero bits that can
+never be cleared by subsequent equal bytes.
+*** =decrypt=
+
+: (decrypt record key)
+
+Decrypt and verify a record produced by ENCRYPT.
+Signals DECRYPTION-FAILED if the HMAC tag does not verify, indicating
+corruption or tampering.
+*** =derive-keys=
+
+: (derive-keys master-secret)
+
+Derive AES and HMAC keys from MASTER-SECRET (a byte vector of any
+length).  Uses HMAC-SHA256 as a KDF: the AES key is
+HMAC(master, "AES"), the HMAC key is HMAC(master, "HMAC").
+
+This is a simple but secure KDF.  For password-based keys, use a
+proper PBKDF (scrypt, argon2) before calling this function.
+*** =encrypt=
+
+: (encrypt plaintext key)
+
+Encrypt PLAINTEXT (byte vector) with KEY.
+Returns [version][nonce][ciphertext][hmac-tag].  The HMAC covers
+version + nonce + ciphertext (encrypt-then-MAC).
+*** =generate-master-secret=
+
+: (generate-master-secret)
+
+Generate a 32-byte random master secret suitable for DERIVE-KEYS.
+*** =generate-nonce=
+
+: (generate-nonce)
+
+Generate a 12-byte nonce.  The first 8 bytes are a random prefix
+(set once at load time); the last 4 bytes are a monotonic counter.
+This guarantees uniqueness within a process and makes collision
+extremely unlikely across restarts.
+*** =make-encryption-key-from-env=
+
+: (make-encryption-key-from-env &optional (env-var "kairos_encryption_key"))
+
+Derive encryption keys from an environment variable.
+The variable should contain a hex-encoded string of at least 64 hex
+characters (32 bytes).  Returns NIL if the variable is not set,
+indicating encryption is disabled.
+*** =make-encryption-key-from-file=
+
+: (make-encryption-key-from-file path)
+
+Load a master secret from PATH and derive encryption keys.
+The file should contain at least 32 bytes of random data.
+*** =nonce-to-iv=
+
+: (nonce-to-iv nonce)
+
+Convert a 12-byte nonce to a 16-byte AES initialization vector.
+The nonce is zero-padded to 16 bytes.  This is safe because AES-CTR
+treats the IV as a counter: the first 12 bytes are our nonce and the
+last 4 bytes are the block counter (incremented internally by Ironclad).
+*** =role-allows-p=
+
+: (role-allows-p role operation)
+
+Check if ROLE permits OPERATION.
+OPERATION is one of :read, :write, :admin, :transact, :query.
+Roles: :admin (all), :read-write (read + write), :read-only (read only).
+
+** Constants
+*** =+crypto-overhead+=
+
+Total overhead per encrypted record: version byte + nonce + HMAC tag.
+*** =+crypto-version+=
+
+Format version byte.  Allows future format changes.
+*** =+hmac-tag-size+=
+
+Size of the HMAC-SHA256 tag in bytes.
+*** =+nonce-size+=
+
+Size of the nonce in bytes (96 bits).  With a 12-byte nonce and a
+random generation strategy, the probability of collision is negligible
+for any practical number of records (birthday bound: ~2^48 records).
+The nonce is padded to 16 bytes (AES block size) before use as the
+AES-CTR initialization vector.
+
 * Package =kairos/datom=
 
 ** Functions
@@ -809,12 +1221,29 @@ an error.
 
 : (aevt-key datom)
 
-Return the AEVT sort key: (A E V TX).
+Return the AEVT sort key: (AID E V TX).
+*** =attr-id-or-self=
+
+: (attr-id-or-self a)
+
+Return the fixnum ID for attribute A, or A itself if unregistered.
+This allows keys to work even before schema registration (e.g. in
+tests), falling back to symbol comparison.
+*** =attribute-id=
+
+: (attribute-id name)
+
+Return the fixnum ID for attribute NAME, or NIL if unregistered.
+*** =attribute-name-for-id=
+
+: (attribute-name-for-id id)
+
+Return the attribute name (symbol) for fixnum ID, or NIL.
 *** =avet-key=
 
 : (avet-key datom)
 
-Return the AVET sort key: (A V E TX).
+Return the AVET sort key: (AID V E TX).
 *** =datom-a=
 
 : (datom-a instance)
@@ -839,6 +1268,10 @@ Return a sort key for DATOM under the given index ORDER.
 ORDER is one of :eavt, :aevt, :avet, :vaet.  The key is a list of
 comparable values suitable for passing to CL:SORT or
 SERAPEUM:ORDERED-SET.
+
+The attribute position in the key uses a fixnum ID (via
+ATTRIBUTE-ID) instead of the symbol name, so that B-tree key
+comparison uses fast numeric (<) instead of STRING<.
 *** =datom-tx=
 
 : (datom-tx instance)
@@ -867,7 +1300,8 @@ currently required - the attribute name is stored as a string.
 
 : (eavt-key datom)
 
-Return the EAVT sort key: (E A V TX).
+Return the EAVT sort key: (E AID V TX).
+AID is the fixnum attribute ID (falls back to the symbol if unregistered).
 *** =encode-datom=
 
 : (encode-datom datom)
@@ -881,12 +1315,17 @@ for ADDED-P.  All multi-byte integers are big-endian.
 : (make-datom e a v &optional (tx 0) (added-p t))
 
 Create a new DATOM with entity E, attribute A, value V, transaction id TX (default 0), and added-p flag (default T). When ADDED-P is NIL, the datom represents a retraction.
+*** =register-attribute-id=
+
+: (register-attribute-id name)
+
+Assign a fixnum ID to attribute NAME if not already assigned.
+Returns the ID.  Called automatically by schema:register-attribute.
 *** =vaet-key=
 
 : (vaet-key datom)
 
-Return the VAET sort key: (V A E TX).
-Only meaningful for :db.type/ref attributes.
+Return the VAET sort key: (V AID E TX).
 
 ** Structures
 *** =datom=
@@ -907,9 +1346,15 @@ functions (EAVT, AEVT, AVET, VAET) depending on which covering index
 they participate in.
 
 ** Variables
+*** =*attribute-ids*=
+
+Hash table mapping attribute name (symbol) → fixnum ID.
 *** =*datom-comparators*=
 
 Alist mapping index order keywords to their key functions.
+*** =*id-attributes*=
+
+Vector mapping fixnum ID → attribute name (symbol).
 
 * Package =kairos/index/aevt=
 
@@ -924,6 +1369,13 @@ This is the workhorse for Datalog clauses of the form
 (?e :attribute ?v).
 
 ** Functions
+*** =aevt-bulk-insert=
+
+: (aevt-bulk-insert index datoms)
+
+Insert DATOMS (a list) into INDEX and return a new AEVT-INDEX.
+More efficient than repeated AEVT-INSERT because it sorts once and
+uses the B-tree's bulk-insert path.
 *** =aevt-empty-p=
 
 : (aevt-empty-p index)
@@ -979,6 +1431,13 @@ Only attributes declared as :indexed in the schema are included in
 the AVET index.
 
 ** Functions
+*** =avet-bulk-insert=
+
+: (avet-bulk-insert index datoms)
+
+Insert DATOMS (a list) into INDEX and return a new AVET-INDEX.
+More efficient than repeated AVET-INSERT because it sorts once and
+uses the B-tree's bulk-insert path.
 *** =avet-empty-p=
 
 : (avet-empty-p index)
@@ -1031,6 +1490,13 @@ queries.  EAVT-LOOKUP-ENTITY returns all datoms for a given entity id.
 EAVT-RANGE supports range scans over entity ids.
 
 ** Functions
+*** =eavt-bulk-insert=
+
+: (eavt-bulk-insert index datoms)
+
+Insert DATOMS (a list) into INDEX and return a new EAVT-INDEX.
+More efficient than repeated EAVT-INSERT because it sorts once and
+uses the B-tree's bulk-insert path.
 *** =eavt-empty-p=
 
 : (eavt-empty-p index)
@@ -1090,6 +1556,13 @@ enabling reverse navigation without scanning the EAVT index.
 : (make-vaet-index)
 
 Create a new empty VAET-INDEX.
+*** =vaet-bulk-insert=
+
+: (vaet-bulk-insert index datoms)
+
+Insert DATOMS (a list) into INDEX and return a new VAET-INDEX.
+More efficient than repeated VAET-INSERT because it sorts once and
+uses the B-tree's bulk-insert path.
 *** =vaet-empty-p=
 
 : (vaet-empty-p index)
@@ -2253,6 +2726,8 @@ Create a new SCHEMA containing the given ATTRIBUTE definitions.
 
 Add or replace ATTRIBUTE in SCHEMA.
 If an attribute with the same name already exists it is replaced.
+Also assigns a global fixnum ID to the attribute name for fast B-tree
+key comparison (see kairos/datom:register-attribute-id).
 *** =schema-attribute=
 
 : (schema-attribute schema name)
@@ -2269,9 +2744,10 @@ Returns T if an attribute was removed, NIL if it was not present.
 : (value-conforms-p attribute value)
 
 Return T if VALUE conforms to ATTRIBUTE's type and cardinality.
-For :CARD-MANY attributes, VALUE must be a sequence where each element
-conforms to the attribute's value type.  For :CARD-ONE, VALUE must be
-a scalar of the correct type.
+For :CARD-MANY attributes, VALUE can be either a scalar (a single
+value being asserted) or a sequence (multiple values asserted at
+once).  Each element must conform to the attribute's value type.
+For :CARD-ONE, VALUE must be a scalar of the correct type.
 
 ** Variables
 *** =*cardinality-db*=
@@ -2328,6 +2804,20 @@ semantics.
 Subclasses implement BLOCK-STORE-GET, BLOCK-STORE-PUT,
 BLOCK-STORE-EXISTS-P, and BLOCK-STORE-LIST for a specific backend
 (local files, S3, DynamoDB, in-memory).
+*** =encrypted-block-store=
+
+A block store wrapper that encrypts data at rest.
+
+Wraps any underlying BLOCK-STORE (memory, file, etc.) and transparently
+encrypts block data before writing and decrypts after reading.  The
+content hash (BLOCK-ID) is computed on the *plaintext* data, so
+deduplication and integrity verification work the same as without
+encryption.  Only the stored bytes are encrypted.
+
+Encryption: AES-256-CTR + HMAC-SHA256 (authenticated encryption via
+KAIROS/CRYPTO:ENCRYPT/DECRYPT).  Each block gets its own nonce, so
+identical plaintext blocks produce different ciphertexts (but the same
+block-id, since the hash is on plaintext).
 *** =file-block-store=
 
 A block store that persists blocks to a directory on disk.
@@ -2383,6 +2873,15 @@ PREFIX (a hex string that block IDs must start with).
 Store DATA (an octet vector) in STORE and return its BLOCK-ID.
 If a block with the same hash already exists, the existing block is
 returned unchanged - PUT is idempotent.
+*** =block-store-put-with-id=
+
+: (block-store-put-with-id store block-id data)
+
+Store DATA in STORE under the given BLOCK-ID.
+This is used by ENCRYPTED-BLOCK-STORE to store ciphertext under a
+plaintext-derived block-id.  The default implementation computes
+the block-id from DATA and stores it, ignoring BLOCK-ID — subclasses
+that need to support external block-ids should override this.
 
 ** Functions
 *** =block-id-hash=
@@ -2413,6 +2912,18 @@ BLOCK-ID.  Returns NIL if the block is not found.
 
 Compute the BLOCK-ID for DATA (an octet vector) by SHA-256 hashing it.
 Returns a BLOCK-ID struct whose HASH slot is the 32-byte digest.
+*** =make-block-id%=
+
+: (make-block-id% hash)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =make-encrypted-block-store=
+
+: (make-encrypted-block-store backend encryption-key)
+
+Create an ENCRYPTED-BLOCK-STORE wrapping BACKEND with ENCRYPTION-KEY.
+The underlying BACKEND stores encrypted bytes; the content hash is
+computed on plaintext before encryption.
 *** =make-file-block-store=
 
 : (make-file-block-store directory)
@@ -2455,10 +2966,6 @@ blocks of approximately this size before storage.
 A B-tree organizing index segments into a searchable structure.
 The tree is persistent: inserts produce a new root, leaving the
 previous tree intact for as-of queries.
-*** =btree-node=
-
-A node in a persistent B-tree.  Nodes are immutable; modifications
-produce new nodes sharing structure with the originals.
 *** =persistent-btree=
 
 A persistent (fully immutable) B-tree.
@@ -2480,23 +2987,15 @@ Return the key comparison function used by BTREE (e.g. #'lex-compare).
 : (btree-root object)
 
 Return the root node of BTREE.
-*** =node-children=
-
-: (node-children object)
-
-Return the vector of child nodes of NODE (empty for leaf nodes).
-*** =node-keys=
-
-: (node-keys object)
-
-Return the vector of keys stored in NODE.
-*** =node-leaf-p=
-
-: (node-leaf-p object)
-
-Return T if NODE is a leaf node (has no children).
 
 ** Functions
+*** =btree-bulk-insert=
+
+: (btree-bulk-insert btree pairs)
+
+Insert a list of (KEY . VALUE) pairs into BTREE and return a new BTREE.
+Pairs are sorted internally.  More efficient than repeated BTREE-INSERT
+because it sorts once and builds leaf nodes in batches.
 *** =btree-delete=
 
 : (btree-delete btree key)
@@ -2536,6 +3035,21 @@ Create a new empty BTREE with the given KEY-ORDER.
 : (make-pbtree &key (key-order :eavt))
 
 Create a new empty PERSISTENT-BTREE.
+*** =node-children=
+
+: (node-children node)
+
+Return the vector of child nodes of NODE (empty for leaf nodes).
+*** =node-keys=
+
+: (node-keys node)
+
+Return the vector of keys stored in NODE.
+*** =node-leaf-p=
+
+: (node-leaf-p node)
+
+Return T if NODE is a leaf node (has no children).
 *** =pbtree-insert=
 
 : (pbtree-insert btree key value)
@@ -2560,6 +3074,14 @@ Return all (key . value) pairs in PERSISTENT-BTREE with keys in
 Return the current root node of PERSISTENT-BTREE.
 The snapshot can be used to query the database as-of this point in
 time, even after further inserts have produced new roots.
+
+** Structures
+*** =btree-node=
+
+A node in a persistent B-tree.  Nodes are immutable; modifications
+produce new nodes sharing structure with the originals.
+
+Keys and children are stored as simple vectors for fast AREF access.
 
 * Package =kairos/storage/segment=
 
@@ -2681,7 +3203,18 @@ On startup, the transactor reads the WAL from the beginning, replays
 each transaction into the indexes, and then begins appending new
 transactions at the end.
 
+When an encryption key is provided, records are encrypted at rest
+using AES-256-CTR + HMAC-SHA256 (authenticated encryption).  The
+on-disk format is unchanged: each record is still length-prefixed,
+but the record payload is the encrypted ciphertext instead of
+plaintext.
+
 ** Generic functions
+*** =wal-encryption-key=
+
+: (wal-encryption-key object)
+
+/Undocumented: this exported symbol needs a docstring./
 *** =wal-path=
 
 : (wal-path object)
@@ -2696,11 +3229,16 @@ Return the byte offset of the next record to write in WAL.
 ** Functions
 *** =make-wal=
 
-: (make-wal path)
+: (make-wal path &key encryption-key)
 
 Create or open a WAL at PATH.
 If the file exists, existing records are read to determine the next
 transaction id and position; otherwise a new file is created.
+
+If ENCRYPTION-KEY (a KAIROS/CRYPTO:ENCRYPTION-KEY) is provided,
+records are encrypted at rest.  The key must be the same one used
+when the WAL was originally created; otherwise records cannot be
+decrypted and WAL-READ will signal DECRYPTION-FAILED.
 *** =tx-record-datoms=
 
 : (tx-record-datoms instance)
@@ -2879,6 +3417,22 @@ If the existing lease has expired, this function takes over the lease
 (lease expiry and takeover).  After takeover, the transactor replays
 the WAL to recover any transactions committed by the previous holder
 that may not have been visible.
+*** =apply-transaction=
+
+: (apply-transaction basis datoms tx-id)
+
+Apply DATOMS (a list or vector of DATOMs) to BASIS, returning a new
+basis.  Each datom's TX slot is set to TX-ID.  Both assertions and
+retractions are INSERTED into all four indexes - retractions are not
+removed, they are recorded with added-p=nil so that time-travel views
+can reconstruct past states.
+
+For :card-one attributes, asserting a new value automatically generates
+implicit retractions for the previous value.
+
+Uses bulk-insert to insert all datoms into each index in a single
+sorted pass, avoiding the per-datom array copying that single inserts
+incur.
 *** =basis-empty-p=
 
 : (basis-empty-p basis)
@@ -3111,18 +3665,35 @@ The current transactor, bound by CONNECT/WITH-DB.
 *** =wire-client=
 
 A wire protocol client that connects to a remote Kairos server.
+When :tls is T, the connection is encrypted with cl+ssl.  When
+:auth-id and :auth-secret are provided, the client authenticates
+immediately after connecting.
 *** =wire-server=
 
 A wire protocol server that exposes a transactor over TCP.
 Remote peers can connect to submit transactions, execute queries, and
 sync their basis.
 
+When TLS is configured, connections are encrypted.  When an auth
+provider is configured, clients must authenticate before performing
+any operation.
+
 ** Generic functions
+*** =wire-server-auth-provider=
+
+: (wire-server-auth-provider object)
+
+/Undocumented: this exported symbol needs a docstring./
 *** =wire-server-running-p=
 
 : (wire-server-running-p object)
 
 Return T if WIRE-SERVER is currently accepting connections.
+*** =wire-server-tls=
+
+: (wire-server-tls object)
+
+/Undocumented: this exported symbol needs a docstring./
 
 ** Functions
 *** =accept-and-handle=
@@ -3138,6 +3709,9 @@ Returns NIL when the server socket has been closed.
 : (client-connect client)
 
 Connect CLIENT to its target server.  Returns the client.
+When TLS is enabled, wraps the socket with cl+ssl.  When auth
+credentials are set, sends an :auth request immediately after
+connecting.
 *** =client-connected-p=
 
 : (client-connected-p client)
@@ -3193,16 +3767,22 @@ Submit DATOMS (a list of DATOMs) as a transaction.  Returns the new
 basis tx-id.
 *** =make-wire-client=
 
-: (make-wire-client &key host port)
+: (make-wire-client &key host port tls auth-id auth-secret)
 
 Create a WIRE-CLIENT targeting HOST:PORT (defaults: 127.0.0.1:4242).
+When TLS is T, the connection uses TLS.  When AUTH-ID and AUTH-SECRET
+are provided, the client authenticates on connect.
 *** =make-wire-server=
 
-: (make-wire-server transactor &key schema rules host port)
+: (make-wire-server transactor &key schema rules host port tls auth-provider)
 
 Create a WIRE-SERVER backed by TRANSACTOR.
 SCHEMA is used for query compilation.  RULES is the rule database.
 HOST and PORT specify the bind address (defaults: 127.0.0.1:4242).
+
+TLS is a plist (:cert-file :key-file) for encrypted transport.
+AUTH-PROVIDER is a KAIROS/CRYPTO:AUTH-PROVIDER for client authentication.
+When either is NIL, the corresponding security feature is disabled.
 *** =start-server=
 
 : (start-server server)

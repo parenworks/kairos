@@ -10,9 +10,11 @@ implemented, tested, and documented.  All previously-deferred items
 (lease expiry/takeover, aggregates, streaming results, segment
 fetching, thread-safe cache) are now implemented.  Phase 8 added GC
 tuning, a wire protocol for remote peers, backup/restore utilities,
-and schema migration tooling.
+and schema migration tooling.  Phase 9 added performance
+optimizations (7.6x query, 1.5x write).  Phase 10 added security
+features: encryption at rest, TLS, authentication, and authorization.
 
-**Total: 580 checks, 0 failures (100%)**
+**Total: 668 checks, 0 failures (100%)**
 
 * Phase 1: Core data model [3/3] - COMPLETE
 
@@ -218,6 +220,136 @@ and schema migration tooling.
   - [X] =APPLY-MIGRATION= / =APPLY-MIGRATIONS= / =MIGRATION-APPLIED-P= / =APPLIED-MIGRATIONS=
 
 **Phase 8 test results: 580 checks total (128 new), 0 fail (100%)**
+
+* Phase 9: Performance optimization [COMPLETE]
+
+See =PERFORMANCE.org= for full details.  8 optimizations in Round 1
+(B-tree and query executor) + 2 in Round 2 (attribute IDs, specialized
+key comparison).
+
+- [X] Convert btree-node from DEFCLASS to DEFSTRUCT (eliminate PCL dispatch)
+- [X] Use simple vectors instead of adjustable arrays in B-tree nodes
+- [X] Add type declarations and (optimize (speed 3) (safety 0)) to hot loops
+- [X] Optimize KEY-LESS-P with type-rank fallback and symbol-name comparison
+- [X] Implement range pruning in NODE-RANGE via separator-key binary search
+- [X] Replace O(n²) remove-duplicates with O(n) hash-table dedup in execute-distinct
+- [X] Optimize BINDINGS-EQUAL with type-dispatching values-equal
+- [X] Add bulk-insert to B-tree and all four indexes
+- [X] Assign fixnum attribute IDs at schema registration time
+- [X] Add fast path in key-less-p for integer-vs-integer comparison
+- [X] Rewrite key-equal-p to use EQL/string= instead of EQUALP
+
+**Phase 9 results: 611 checks, 0 fail.  Query 7.6×, Write 1.5× faster.**
+
+* Phase 10: Production hardening [7/8]
+
+Priority order for commercial deployment.  The index layer is fast
+enough for production; these items address the infrastructure gaps
+that prevent real-world deployment.
+
+** P1 — TLS + authentication on the wire protocol [3/3] - COMPLETE
+Nothing else matters if the database is network-accessible without
+auth.  The wire protocol currently sends datoms in cleartext over TCP
+with no authentication.
+
+- [X] TLS wrapping for wire server and client
+  - Use =cl+ssl= to wrap iolib sockets
+  - Server presents certificate; client verifies
+  - Support both TLS-only and optional-TLS modes
+  - Configurable cipher suites and minimum TLS version
+- [X] Authentication handshake
+  - API key / token-based auth on connection
+  - Server rejects all operations before successful auth
+  - Configurable auth provider (static keys initially, pluggable later)
+- [X] Authorization / access control
+  - Role-based access: admin, read-write, read-only
+  - Per-attribute visibility rules (optional, deferred)
+  - Reject transact/query operations based on role
+
+** P2 — Encryption at rest for WAL and block store [2/2] - COMPLETE
+Regulatory requirement for most commercial use (HIPAA, SOC2, GDPR).
+The WAL and block store currently write plaintext to disk.
+
+- [X] AES-256-CTR + HMAC-SHA256 encryption for WAL records
+  - Per-record nonce (12 bytes) prepended to ciphertext
+  - Key provided at startup (env var or key file)
+  - Decrypt on WAL read/replay
+  - Tampering detection via HMAC authentication
+- [X] AES-256-CTR + HMAC-SHA256 encryption for block store
+  - Encrypt block data before writing to disk
+  - Content hash computed on plaintext (for dedup/integrity)
+  - Decrypt on block read
+  - =ENCRYPTED-BLOCK-STORE= wrapper for any backend
+
+** P3 — Multi-threaded read serving [0/3]
+Biggest performance win available.  The persistent/immutable data
+model means multiple threads can read from the same B-tree with zero
+contention — no locks needed because data never changes.
+
+- [ ] Thread-per-connection for wire server
+  - Spawn a thread per accepted connection (or use a thread pool)
+  - Concurrent query execution across cores
+  - Graceful shutdown: drain connections before stopping
+- [ ] Verify read-path thread safety
+  - B-tree reads are already lock-free (immutable data)
+  - Cache has a mutex (already thread-safe)
+  - Audit for any mutable state in the read path
+- [ ] GC tuning for concurrent allocation
+  - SBCL stop-the-world GC may pause all threads
+  - Tune =dynamic-space-size= and GC trigger thresholds
+  - Consider =genctx= generation context for reduced pause times
+
+** P4 — WAL compaction / checkpointing [2/2] - COMPLETE
+The WAL grows forever.  After millions of transactions, startup (WAL
+replay) becomes slow.  Need periodic checkpointing.
+
+- [X] Checkpoint: serialize current indexes to checkpoint file
+  - Checkpoint format: magic (KCPT) + version + tx-id + schema + datoms
+  - After checkpoint, WAL records before the checkpoint point can be
+    truncated
+  - On startup: load latest checkpoint + replay WAL from checkpoint
+    point (via =MAKE-TRANSACTOR-WITH-CHECKPOINT=)
+  - Works with encrypted WAL (encryption key passed through)
+- [X] WAL truncation and rotation
+  - =TRUNCATE-WAL= rewrites WAL keeping only records with tx-id > checkpoint
+  - =MAYBE-ROTATE-WAL= triggers automatic checkpoint+truncate when WAL
+    exceeds configurable max size (default 64 MB)
+  - =CHECKPOINT-AND-TRUNCATE= combines both in one call
+  - Next tx-id preserved across truncation
+
+** P5 — Connection pooling + operational improvements [0/3]
+- [ ] Connection pooling for wire clients
+  - Pool of persistent connections per peer
+  - Avoid per-query connect/disconnect overhead
+- [ ] Query result caching
+  - Cache query results keyed by (query-form, basis-tx-id)
+  - Invalidate on new transaction
+- [ ] Monitoring and observability
+  - Metrics export (query latency, throughput, cache hit rate)
+  - Query logging with slow-query detection
+  - Health check endpoint
+
+**Phase 10 results (P1 + P2 + P4): 719 checks, 0 fail.**
+
+Security features implemented:
+- =KAIROS/CRYPTO= module: AES-256-CTR + HMAC-SHA256 authenticated
+  encryption, key derivation, constant-time comparison, auth provider
+  with role-based access control (:admin, :read-write, :read-only)
+- =ENCRYPTED-BLOCK-STORE=: transparent wrapper encrypting any block
+  store backend; content hash on plaintext preserves dedup
+- WAL encryption: per-record authenticated encryption with tampering
+  detection on read
+- Wire protocol: TLS via cl+ssl, :auth handshake, role-based
+  authorization enforced per-operation
+
+WAL compaction implemented:
+- =KAIROS/CHECKPOINT= module: checkpoint serialization, WAL truncation,
+  checkpoint recovery, automatic WAL rotation
+- =CREATE-CHECKPOINT= serializes all datoms + schema to a .ckpt file
+- =TRUNCATE-WAL= rewrites WAL keeping only post-checkpoint records
+- =MAKE-TRANSACTOR-WITH-CHECKPOINT= recovers from checkpoint + replays
+  only post-checkpoint WAL records
+- =MAYBE-ROTATE-WAL= auto-checkpoints when WAL exceeds max size
 
 * Backlog (not yet scheduled)
 

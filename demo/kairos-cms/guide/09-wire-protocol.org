@@ -4,12 +4,104 @@
 
 Kairos ships a TCP wire protocol in the =kairos/wire= package that lets multiple processes share a single Kairos database instance over the network. The protocol is binary-framed and supports concurrent reads with serialized writes through the server's transactor.
 
+The wire protocol supports optional TLS encryption and token-based authentication with role-based access control. When TLS is enabled, all communication is encrypted via cl+ssl. When an auth provider is configured, clients must authenticate before performing any operation.
+
 The package exposes two special variables for default connection settings:
 
 | Variable        | Default value | Description                       |
 |-----------------+---------------+-----------------------------------|
 | =*default-host*= | ="127.0.0.1"= | Default host used by clients      |
 | =*default-port*= | =7878=        | Default TCP port for server/client |
+
+* TLS Encryption
+
+The wire protocol supports TLS via cl+ssl, wrapping iolib sockets. When TLS is enabled, the server presents a certificate and the client verifies it against a CA.
+
+** Server with TLS
+
+#+begin_src lisp
+(defvar *server*
+  (kairos/wire:make-wire-server
+   :host "0.0.0.0"
+   :port 7878
+   :tls t
+   :cert-file "/path/to/server-cert.pem"
+   :key-file "/path/to/server-key.pem"))
+#+end_src
+
+** Client with TLS
+
+#+begin_src lisp
+(defvar *client*
+  (kairos/wire:make-wire-client
+   :host "example.com"
+   :port 7878
+   :tls t
+   :cert-file "/path/to/ca-cert.pem"))
+#+end_src
+
+When =:tls= is =T=, the connection is encrypted. The server's =:cert-file= and =:key-file= specify the server certificate and private key. The client's =:cert-file= specifies the CA certificate for verifying the server.
+
+* Authentication and Authorization
+
+When an auth provider is configured on the server, clients must authenticate before performing any operation. Authentication uses token-based credentials with role-based access control.
+
+** Auth Provider
+
+The =kairos/crypto= package provides the auth provider:
+
+#+begin_src lisp
+;; Create an auth provider
+(defparameter *auth* (kairos/crypto:make-auth-provider))
+
+;; Register tokens with roles
+(kairos/crypto:add-token *auth* "admin-key" "admin-secret" :admin)
+(kairos/crypto:add-token *auth* "writer-key" "writer-secret" :read-write)
+(kairos/crypto:add-token *auth* "reader-key" "reader-secret" :read-only)
+#+end_src
+
+** Server with Authentication
+
+#+begin_src lisp
+(defvar *server*
+  (kairos/wire:make-wire-server
+   :host "0.0.0.0"
+   :port 7878
+   :tls t
+   :cert-file "/path/to/server-cert.pem"
+   :key-file "/path/to/server-key.pem"
+   :auth-provider *auth*))
+#+end_src
+
+** Client Authentication
+
+Clients provide credentials when connecting:
+
+#+begin_src lisp
+(defvar *client*
+  (kairos/wire:make-wire-client
+   :host "example.com"
+   :port 7878
+   :tls t
+   :cert-file "/path/to/ca-cert.pem"
+   :auth-id "admin-key"
+   :auth-secret "admin-secret"))
+
+(kairos/wire:client-connect *client*)
+;; The client authenticates immediately after connecting
+#+end_src
+
+** Roles and Permissions
+
+Roles enforce operation-level authorization:
+
+| Role          | transact | query | sync | admin |
+|--------------+----------+-------+------+-------|
+| =:admin=       | Yes      | Yes   | Yes  | Yes   |
+| =:read-write=  | Yes      | Yes   | Yes  | No    |
+| =:read-only=   | No       | Yes   | No   | No    |
+
+The server calls =kairos/crypto:role-allows-p= before dispatching any request. Unauthorized requests are rejected with an error.
 
 * Server API
 
@@ -201,13 +293,14 @@ The wire protocol frames each message with a length prefix and an operation tag.
 | =*default-host*=             | string                                             | Default client host                  |
 | =*default-port*=             | integer                                            | Default server/client port           |
 | =wire-server=                | structure                                          | Server handle                        |
-| =make-wire-server=           | (&key host port) -> wire-server                    | Create a server                      |
+| =make-wire-server=           | (&key host port tls cert-file key-file auth-provider) -> wire-server | Create a server (with optional TLS + auth) |
 | =start-server=               | (server) -> t                                      | Start the accept loop                |
 | =stop-server=                | (server) -> t                                      | Stop the server                      |
 | =wire-server-running-p=      | (server) -> boolean                                | Check if running                     |
 | =accept-and-handle=          | (server) -> t                                      | Handle one connection                |
+| =wire-server-auth-provider=  | (server) -> auth-provider                          | Get the server's auth provider       |
 | =wire-client=                | structure                                          | Client handle                        |
-| =make-wire-client=           | (&key host port) -> wire-client                    | Create a client                      |
+| =make-wire-client=           | (&key host port tls cert-file auth-id auth-secret) -> wire-client | Create a client (with optional TLS + auth) |
 | =client-connect=             | (client) -> t                                      | Open the connection                  |
 | =client-disconnect=          | (client) -> t                                      | Close the connection                 |
 | =client-connected-p=         | (client) -> boolean                                | Check if connected                   |

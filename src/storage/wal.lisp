@@ -13,7 +13,14 @@
    (position :accessor wal-position :initform 0
              :documentation "Byte offset of the next record to write.")
    (next-id  :accessor wal-next-id :initform 1
-             :documentation "Next transaction id to assign."))
+             :documentation "Next transaction id to assign.")
+   (encryption-key :initarg :encryption-key :reader wal-encryption-key
+                   :initform nil
+                   :documentation "Optional KAIROS/CRYPTO:ENCRYPTION-KEY for
+encryption at rest.  When non-NIL, each WAL record is encrypted with
+AES-256-CTR + HMAC-SHA256 before being written to disk, and decrypted
+after being read.  When NIL, records are stored in plaintext (for
+backwards compatibility and testing)."))
   (:documentation
    "Write-ahead log for transaction durability.
 
@@ -24,7 +31,13 @@ all committed transactions.
 
 On startup, the transactor reads the WAL from the beginning, replays
 each transaction into the indexes, and then begins appending new
-transactions at the end."))
+transactions at the end.
+
+When an encryption key is provided, records are encrypted at rest
+using AES-256-CTR + HMAC-SHA256 (authenticated encryption).  The
+on-disk format is unchanged: each record is still length-prefixed,
+but the record payload is the encrypted ciphertext instead of
+plaintext."))
 
 (defstruct (tx-record
   (:copier nil)
@@ -37,11 +50,16 @@ milliseconds at which the transaction was committed."
   (datoms (vector) :type vector)
   (timestamp 0 :type (unsigned-byte 64)))
 
-(defun make-wal (path)
+(defun make-wal (path &key encryption-key)
   "Create or open a WAL at PATH.
 If the file exists, existing records are read to determine the next
-transaction id and position; otherwise a new file is created."
-  (let ((wal (make-instance 'wal :path path)))
+transaction id and position; otherwise a new file is created.
+
+If ENCRYPTION-KEY (a KAIROS/CRYPTO:ENCRYPTION-KEY) is provided,
+records are encrypted at rest.  The key must be the same one used
+when the WAL was originally created; otherwise records cannot be
+decrypted and WAL-READ will signal DECRYPTION-FAILED."
+  (let ((wal (make-instance 'wal :path path :encryption-key encryption-key)))
     (if (probe-file path)
         (progn
           ;; Read existing records to find the highest tx-id
@@ -72,14 +90,18 @@ a TX-RECORD with the assigned transaction id."
          (record (make-tx-record :id id
                                  :datoms (coerce datoms 'vector)
                                  :timestamp timestamp))
-         (encoded (encode-tx-record record)))
-    ;; Write: [4 bytes: record length] [N bytes: record data]
+         (encoded (encode-tx-record record))
+         ;; Encrypt if key is present
+         (payload (if (wal-encryption-key wal)
+                      (kairos/crypto:encrypt encoded (wal-encryption-key wal))
+                      encoded)))
+    ;; Write: [4 bytes: payload length] [N bytes: payload data]
     (let ((stream (wal-stream wal)))
-      (write-sequence (uint32-to-octets (length encoded)) stream)
-      (write-sequence encoded stream)
+      (write-sequence (uint32-to-octets (length payload)) stream)
+      (write-sequence payload stream)
       (finish-output stream)
       (sb-posix:fsync (sb-sys:fd-stream-fd stream))
-      (incf (wal-position wal) (+ 4 (length encoded)))
+      (incf (wal-position wal) (+ 4 (length payload)))
       (incf (wal-next-id wal)))
     record))
 
@@ -93,16 +115,21 @@ Returns a list of TX-RECORDs in commit order."
 Used for peer catch-up and incremental recovery."
   (with-open-file (stream (wal-path wal) :element-type '(unsigned-byte 8))
     (file-position stream position)
-    (read-records-from-stream stream)))
+    (read-records-from-stream stream (wal-encryption-key wal))))
 
 (defun wal-read-raw (wal)
   "Read all records from the WAL file (used internally)."
   (with-open-file (stream (wal-path wal) :element-type '(unsigned-byte 8))
-    (read-records-from-stream stream)))
+    (read-records-from-stream stream (wal-encryption-key wal))))
 
-(defun read-records-from-stream (stream)
+(defun read-records-from-stream (stream &optional encryption-key)
   "Read all TX-RECORDs from STREAM until EOF or corruption.
-On corruption (truncated record), stops and returns what was read."
+On corruption (truncated record), stops and returns what was read.
+
+If ENCRYPTION-KEY is provided, each record's payload is decrypted
+before decoding.  A DECRYPTION-FAILED error (indicating tampering or
+a wrong key) stops reading and returns what was successfully read so
+far."
   (let ((records '()))
     (handler-case
         (loop
@@ -116,8 +143,13 @@ On corruption (truncated record), stops and returns what was read."
                 (let ((data (make-array len :element-type '(unsigned-byte 8))))
                   (let ((data-read (read-sequence data stream)))
                     (when (< data-read len) (return))
-                    (push (decode-tx-record data) records)))))))
+                    ;; Decrypt if key is present
+                    (let ((plaintext (if encryption-key
+                                         (kairos/crypto:decrypt data encryption-key)
+                                         data)))
+                      (push (decode-tx-record plaintext) records))))))))
       (end-of-file () nil)
+      (kairos/crypto:decryption-failed () nil)
       (error () nil))
     (nreverse records)))
 

@@ -118,8 +118,34 @@ The =kairos/storage/block= package provides the low-level content-addressed bloc
 |--------------------------+--------------------------------------|
 | =make-file-block-store=  | Persistent block store on disk       |
 | =make-memory-block-store=| In-memory block store (for testing)  |
+| =make-encrypted-block-store= | Encrypted wrapper for any block store |
 
 Both implement the =block-store= interface.
+
+** Encrypted Block Store
+
+The =make-encrypted-block-store= wrapper transparently encrypts any block store backend using AES-256-CTR + HMAC-SHA256. Content hashes are computed on plaintext (preserving deduplication and integrity verification), but only ciphertext is stored on disk.
+
+#+begin_src lisp
+;; Create an encryption key
+(defparameter *key* (kairos/crypto:derive-keys
+                     (kairos/crypto:generate-master-secret)))
+
+;; Wrap a file block store with encryption
+(defparameter *store*
+  (kairos/storage/block:make-encrypted-block-store
+   (kairos/storage/block:make-file-block-store :path "/data/mydb/blocks/")
+   *key*))
+
+;; Use it like a normal block store — encryption is transparent
+(kairos/storage/block:block-store-put *store* #(1 2 3 4))
+;; => block-id (computed on plaintext, so same ID as unencrypted)
+
+(kairos/storage/block:block-store-get *store* *block-id*)
+;; => #(1 2 3 4) (decrypted transparently on read)
+#+end_src
+
+Tampered blocks are detected on read via HMAC verification and raise =kairos/crypto:decryption-failed=.
 
 ** Block Store Operations
 
@@ -238,6 +264,7 @@ This is a manual operation because determining which blobs are "referenced" requ
 | =block-store=             | interface                                          | Block store protocol                 |
 | =make-file-block-store=   | (path &key block-size) -> block-store              | File-backed block store              |
 | =make-memory-block-store= | (&key block-size) -> block-store                   | In-memory block store                |
+| =make-encrypted-block-store= | (block-store encryption-key) -> block-store     | Encrypted wrapper                    |
 | =block-store-put=         | (block-store data) -> block-id                     | Store a block                        |
 | =block-store-get=         | (block-store block-id) -> vector                   | Retrieve a block                     |
 | =block-store-get-verified=| (block-store block-id) -> vector                   | Retrieve and verify                  |

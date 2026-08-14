@@ -25,7 +25,7 @@
 
 (in-package #:kairos/benchmark)
 
-;; ── Timing utilities ──
+;; -- Timing utilities --
 
 (declaim (inline now-us))
 (defun now-us ()
@@ -46,7 +46,7 @@
     ((< us 1000000) (format nil "~,1f ms" (/ us 1000.0)))
     (t (format nil "~,3f s" (/ us 1000000.0)))))
 
-;; ── Schema setup ──
+;; -- Schema setup --
 
 (defun make-bench-schema ()
   "Create a schema with realistic attributes for benchmarking."
@@ -81,7 +81,7 @@
    (kairos/datom:make-datom eid :person/salary (+ 30000 (mod (* eid 13) 70000)))
    (kairos/datom:make-datom eid :person/active (evenp eid))))
 
-;; ── Benchmark: Write throughput ──
+;; -- Benchmark: Write throughput --
 
 (defun bench-write-throughput (n-entities)
   "Measure write throughput: insert N-ENTITIES one at a time.
@@ -117,7 +117,7 @@ Returns a plist with :datoms/sec, :txns/sec, :total-time-s."
             :total-time-s elapsed-s
             :datoms-per-second (/ total-datoms elapsed-s)))))
 
-;; ── Benchmark: Read latency percentiles ──
+;; -- Benchmark: Read latency percentiles --
 
 (defun bench-read-latency (n-entities n-samples)
   "Measure per-operation latency for entity lookups.
@@ -184,7 +184,7 @@ Runs simple single-clause queries like (?e :person/name ?name)."
                 :max (aref sorted (1- n-samples))
                 :mean (floor (reduce #'+ sorted) n-samples)))))))
 
-;; ── Benchmark: Read throughput ──
+;; -- Benchmark: Read throughput --
 
 (defun bench-read-throughput (n-entities n-iterations)
   "Measure read throughput: how many entity lookups per second."
@@ -215,7 +215,7 @@ Runs simple single-clause queries like (?e :person/name ?name)."
                 :total-time-s elapsed-s
                 :ops-per-second (/ total-ops elapsed-s)))))))
 
-;; ── Benchmark: Scaling ──
+;; -- Benchmark: Scaling --
 
 (defun bench-scaling ()
   "Run read and write benchmarks at multiple scales."
@@ -239,7 +239,7 @@ Runs simple single-clause queries like (?e :person/name ?name)."
                 (format-us (getf latency-result :p50)))))
     (nreverse results)))
 
-;; ── Benchmark: Query patterns ──
+;; -- Benchmark: Query patterns --
 
 (defun bench-query-patterns (n-entities)
   "Benchmark different query patterns:
@@ -336,7 +336,126 @@ Runs simple single-clause queries like (?e :person/name ?name)."
                   results)))
         (nreverse results)))))
 
-;; ── Main entry point ──
+;; -- Benchmark: Encryption overhead --
+
+(defun bench-crypto-throughput (n-records record-size)
+  "Measure raw crypto throughput: encrypt + decrypt N-RECORDS of
+RECORD-SIZE bytes each.  Returns datoms/sec equivalent."
+  (let* ((master (kairos/crypto:generate-master-secret))
+         (key (kairos/crypto:derive-keys master))
+         (plaintext (make-array record-size :element-type '(unsigned-byte 8))))
+    (dotimes (i record-size)
+      (setf (aref plaintext i) (random 256)))
+    ;; Warm up
+    (dotimes (i 100)
+      (kairos/crypto:decrypt (kairos/crypto:encrypt plaintext key) key))
+    ;; Measure encrypt
+    (let ((start (now-us)))
+      (dotimes (i n-records)
+        (kairos/crypto:encrypt plaintext key))
+      (let* ((enc-elapsed-us (- (now-us) start))
+             (enc-elapsed-s (max (/ enc-elapsed-us 1000000.0) 0.000001)))
+        ;; Measure decrypt
+        (let ((ciphertexts (loop repeat n-records
+                                collect (kairos/crypto:encrypt plaintext key))))
+          (setf start (now-us))
+          (dolist (ct ciphertexts)
+            (kairos/crypto:decrypt ct key))
+          (let* ((dec-elapsed-us (- (now-us) start))
+                 (dec-elapsed-s (max (/ dec-elapsed-us 1000000.0) 0.000001)))
+            (list :n-records n-records
+                  :record-size record-size
+                  :encrypt-per-second (/ n-records enc-elapsed-s)
+                  :decrypt-per-second (/ n-records dec-elapsed-s)
+                  :encrypt-us-per-record (/ enc-elapsed-us n-records)
+                  :decrypt-us-per-record (/ dec-elapsed-us n-records))))))))
+
+(defun bench-wal-encryption-overhead (n-entities)
+  "Compare WAL write throughput with and without encryption.
+Inserts N-ENTITIES (6 datoms each) and measures wall-clock time."
+  (let* ((all-datoms (loop for i below n-entities
+                          append (make-entity-datoms i n-entities)))
+         (path-plain "/tmp/kairos-bench-wal-plain.bin")
+         (path-enc "/tmp/kairos-bench-wal-enc.bin")
+         (master (kairos/crypto:generate-master-secret))
+         (key (kairos/crypto:derive-keys master))
+         plain-s enc-s)
+    ;; Without encryption
+    (let ((wal-plain (kairos/storage/wal:make-wal path-plain)))
+      (unwind-protect
+           (let ((start (now-us)))
+             (dolist (datom all-datoms)
+               (kairos/storage/wal:wal-append wal-plain (list datom)))
+             (setf plain-s (/ (- (now-us) start) 1000000.0)))
+        (kairos/storage/wal:wal-close wal-plain)
+        (when (probe-file path-plain) (delete-file path-plain))))
+    ;; With encryption
+    (let ((wal-enc (kairos/storage/wal:make-wal path-enc :encryption-key key)))
+      (unwind-protect
+           (let ((start (now-us)))
+             (dolist (datom all-datoms)
+               (kairos/storage/wal:wal-append wal-enc (list datom)))
+             (setf enc-s (/ (- (now-us) start) 1000000.0)))
+        (kairos/storage/wal:wal-close wal-enc)
+        (when (probe-file path-enc) (delete-file path-enc))))
+    (list :n-entities n-entities
+          :total-datoms (length all-datoms)
+          :plain-wal-s plain-s
+          :encrypted-wal-s enc-s
+          :overhead-ratio (/ enc-s (max plain-s 0.000001))
+          :plain-datoms-per-second (/ (length all-datoms) (max plain-s 0.000001))
+          :encrypted-datoms-per-second (/ (length all-datoms) (max enc-s 0.000001)))))
+
+(defun bench-block-encryption-overhead (n-blocks block-size)
+  "Compare block store put+get throughput with and without encryption.
+Writes N-BLOCKS of BLOCK-SIZE bytes each, then reads them all back
+multiple times to get measurable timings."
+  (let* ((master (kairos/crypto:generate-master-secret))
+         (key (kairos/crypto:derive-keys master))
+         (backend (kairos/storage/block:make-memory-block-store))
+         (enc-store (kairos/storage/block:make-encrypted-block-store backend key))
+         (plain-store (kairos/storage/block:make-memory-block-store))
+         (blocks (loop repeat n-blocks
+                      collect (let ((data (make-array block-size
+                                                      :element-type '(unsigned-byte 8))))
+                                (dotimes (i block-size)
+                                  (setf (aref data i) (random 256)))
+                                data)))
+         (read-iters 100))
+    ;; Write: plain
+    (let ((start (now-us)))
+      (dolist (data blocks)
+        (kairos/storage/block:block-store-put plain-store data))
+      (let* ((plain-write-us (- (now-us) start))
+             ;; Write: encrypted
+             (start2 (now-us)))
+        (dolist (data blocks)
+          (kairos/storage/block:block-store-put enc-store data))
+        (let* ((enc-write-us (- (now-us) start2))
+               ;; Read: plain (multiple iterations)
+               (ids (kairos/storage/block:block-store-list plain-store))
+               (start3 (now-us)))
+          (dotimes (iter read-iters)
+            (dolist (id ids)
+              (kairos/storage/block:block-store-get plain-store id)))
+          (let* ((plain-read-us (/ (- (now-us) start3) read-iters))
+                 ;; Read: encrypted
+                 (enc-ids (kairos/storage/block:block-store-list enc-store))
+                 (start4 (now-us)))
+            (dotimes (iter read-iters)
+              (dolist (id enc-ids)
+                (kairos/storage/block:block-store-get enc-store id)))
+            (let* ((enc-read-us (/ (- (now-us) start4) read-iters)))
+              (list :n-blocks n-blocks
+                    :block-size block-size
+                    :plain-write-us plain-write-us
+                    :encrypted-write-us enc-write-us
+                    :plain-read-us plain-read-us
+                    :encrypted-read-us enc-read-us
+                    :write-overhead-ratio (/ enc-write-us (max plain-write-us 1))
+                    :read-overhead-ratio (/ enc-read-us (max plain-read-us 1))))))))))
+
+;; -- Main entry point --
 
 (defun run-all-benchmarks ()
   "Run all benchmarks and print results."
@@ -348,7 +467,7 @@ Runs simple single-clause queries like (?e :person/name ?name)."
           (machine-instance))
   (format t "~&")
 
-  ;; ── Query patterns (10K entities) ──
+  ;; -- Query patterns (10K entities) --
   (format t "~&=== Query Pattern Latency (10,000 entities) ===~%")
   (let ((patterns (bench-query-patterns 10000)))
     (dolist (p patterns)
@@ -359,7 +478,7 @@ Runs simple single-clause queries like (?e :person/name ?name)."
               (format-us (getf p :p99)))))
   (format t "~&")
 
-  ;; ── Scaling ──
+  ;; -- Scaling --
   (format t "~&=== Scaling: Write & Read Throughput ===~%")
   (let ((scaling (bench-scaling)))
     (format t "~&")
@@ -395,7 +514,7 @@ Runs simple single-clause queries like (?e :person/name ?name)."
           (print scaling f)))))
   (format t "~&")
 
-  ;; ── Query latency at 10K ──
+  ;; -- Query latency at 10K --
   (format t "~&=== Datalog Query Latency (10,000 entities, 1000 samples) ===~%")
   (let ((ql (bench-query-latency 10000 1000)))
     (format t "~&  p50=~A  p95=~A  p99=~A  min=~A  max=~A  mean=~A~%"
@@ -405,6 +524,38 @@ Runs simple single-clause queries like (?e :person/name ?name)."
             (format-us (getf ql :min))
             (format-us (getf ql :max))
             (format-us (getf ql :mean))))
+  (format t "~&")
+
+  ;; -- Encryption overhead --
+  (format t "~&=== Encryption Overhead ===~%")
+  (format t "~&--- Raw crypto throughput ---~%")
+  (dolist (size '(64 256 1024 4096 65536))
+    (let ((result (bench-crypto-throughput 1000 size)))
+      (format t "~&  ~6D-byte records: encrypt ~,0f/s (~A each), decrypt ~,0f/s (~A each)~%"
+              size
+              (getf result :encrypt-per-second)
+              (format-us (getf result :encrypt-us-per-record))
+              (getf result :decrypt-per-second)
+              (format-us (getf result :decrypt-us-per-record)))))
+  (format t "~&")
+  (format t "~&--- WAL encryption overhead (1,000 entities, 6 datoms each) ---~%")
+  (let ((wal-result (bench-wal-encryption-overhead 1000)))
+    (format t "~&  Plain WAL:     ~,0f datoms/s (~,3f s)~%"
+            (getf wal-result :plain-datoms-per-second)
+            (getf wal-result :plain-wal-s))
+    (format t "~&  Encrypted WAL: ~,0f datoms/s (~,3f s)~%"
+            (getf wal-result :encrypted-datoms-per-second)
+            (getf wal-result :encrypted-wal-s))
+    (format t "~&  Overhead:      ~,2fx slower~%"
+            (getf wal-result :overhead-ratio)))
+  (format t "~&")
+  (format t "~&--- Block store encryption overhead (1,000 blocks) ---~%")
+  (dolist (size '(1024 16384 65536))
+    (let ((block-result (bench-block-encryption-overhead 1000 size)))
+      (format t "~&  ~6D-byte blocks: write ~,2fx overhead, read ~,2fx overhead~%"
+              size
+              (getf block-result :write-overhead-ratio)
+              (getf block-result :read-overhead-ratio))))
   (format t "~&")
 
   (format t "~&========================================~%")

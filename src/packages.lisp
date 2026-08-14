@@ -54,6 +54,49 @@ and several expose restarts (e.g. RETRY-TRANSACTION for
 TRANSACTION-CONFLICT) so that interactive development and automated
 retry share the same code path."))
 
+(defpackage #:kairos/crypto
+  (:use #:cl)
+  (:import-from #:kairos/conditions #:kairos-error)
+  (:export #:encryption-key
+           #:encryption-aes-key
+           #:encryption-hmac-key
+           #:auth-token
+           #:auth-provider
+           #:crypto-error
+           #:decryption-failed
+           #:decryption-failed-reason
+           #:derive-keys
+           #:make-encryption-key-from-file
+           #:make-encryption-key-from-env
+           #:encrypt
+           #:decrypt
+           #:generate-master-secret
+           #:generate-nonce
+           #:nonce-to-iv
+           #:constant-time-equal
+           #:auth-token-id
+           #:auth-token-secret
+           #:auth-token-role
+           #:authenticate
+           #:add-token
+           #:remove-token
+           #:token-role
+           #:role-allows-p
+           #:+crypto-version+
+           #:+crypto-overhead+
+           #:+nonce-size+
+           #:+hmac-tag-size+)
+  (:documentation
+   "Cryptographic primitives for Kairos.
+
+Provides authenticated encryption (AES-256-CTR + HMAC-SHA256) for
+encryption at rest, and token-based authentication with role-based
+authorization for the wire protocol.
+
+Encryption format: [version:1][nonce:12][ciphertext:N][hmac:32]
+The HMAC covers version + nonce + ciphertext (encrypt-then-MAC),
+providing confidentiality and integrity."))
+
 (defpackage #:kairos/datom
   (:use #:cl)
   (:export #:datom
@@ -165,6 +208,11 @@ overhead for bulk operations like segment building and WAL replay."))
 
 (defpackage #:kairos/wire
   (:use #:cl #:iolib)
+  (:import-from #:kairos/crypto
+                #:auth-provider
+                #:authenticate
+                #:auth-token-role
+                #:role-allows-p)
   (:export #:*default-port*
            #:*default-host*
            #:wire-server
@@ -173,6 +221,8 @@ overhead for bulk operations like segment building and WAL replay."))
            #:stop-server
            #:accept-and-handle
            #:wire-server-running-p
+           #:wire-server-tls
+           #:wire-server-auth-provider
            #:wire-client
            #:make-wire-client
            #:client-connect
@@ -192,8 +242,13 @@ overhead for bulk operations like segment building and WAL replay."))
 The wire protocol allows peers to connect to a remote transactor over
 TCP.  Messages are length-prefixed cl-conspack encoded plists.
 
-Operations: :ping, :transact, :query, :sync, :db-as-of, :db-since,
-:entity, :schema."))
+Operations: :auth, :ping, :transact, :query, :sync, :db-as-of,
+:db-since, :entity, :schema.
+
+Security: When :tls is configured, connections are encrypted with
+cl+ssl.  When :auth-provider is set, clients must authenticate before
+performing any operation.  Authorization is role-based (:admin,
+:read-write, :read-only)."))
 
 (defpackage #:kairos/backup
   (:use #:cl)
@@ -207,6 +262,41 @@ Operations: :ping, :transact, :query, :sync, :db-as-of, :db-since,
 The backup format captures the schema, WAL, and all content-addressed
 blocks into a single file.  Restore recreates the block store and WAL,
 then replays the WAL to rebuild indexes."))
+
+(defpackage #:kairos/checkpoint
+  (:use #:cl)
+  (:export #:checkpoint
+           #:checkpoint-p
+           #:checkpoint-tx-id
+           #:checkpoint-datoms
+           #:checkpoint-schema
+           #:checkpoint-path
+           #:load-checkpoint
+           #:checkpoint-exists-p
+           #:create-checkpoint
+           #:truncate-wal
+           #:checkpoint-and-truncate
+           #:recover-from-checkpoint
+           #:make-transactor-with-checkpoint
+           #:maybe-rotate-wal
+           #:wal-size
+           #:*default-checkpoint-suffix*
+           #:*default-max-wal-size*)
+  (:documentation
+   "WAL compaction via checkpointing.
+
+A checkpoint serializes the current database basis (all datoms from all
+four indexes plus the schema) to a file.  After a checkpoint, WAL records
+with tx-id <= the checkpoint's tx-id can be truncated, because the basis
+already contains their effects.
+
+On startup, the transactor loads the latest checkpoint (if any) and then
+replays only WAL records with tx-id > checkpoint-tx-id.  This keeps
+startup time bounded regardless of how many transactions have been
+committed over the database's lifetime.
+
+WAL rotation triggers an automatic checkpoint+truncate when the WAL file
+exceeds *DEFAULT-MAX-WAL-SIZE* bytes."))
 
 (defpackage #:kairos/migration
   (:use #:cl)
@@ -278,6 +368,10 @@ are tracked so that cache sizing can be tuned empirically."))
 
 (defpackage #:kairos/storage/block
   (:use #:cl)
+  (:import-from #:kairos/crypto
+                #:encryption-key
+                #:encrypt
+                #:decrypt)
   (:export #:block-store
            #:block-id
            #:block-data
@@ -291,6 +385,7 @@ are tracked so that cache sizing can be tuned empirically."))
            #:block-store-get-verified
            #:block-store-get
            #:block-store-put
+           #:block-store-put-with-id
            #:block-store-exists-p
            #:block-store-delete
            #:block-store-list
@@ -298,6 +393,8 @@ are tracked so that cache sizing can be tuned empirically."))
            #:make-file-block-store
            #:memory-block-store
            #:make-memory-block-store
+           #:encrypted-block-store
+           #:make-encrypted-block-store
            #:*default-block-size*)
   (:documentation
    "Content-addressed block store.
@@ -349,6 +446,11 @@ segment IDs, leaving the originals intact for historical queries."))
 
 (defpackage #:kairos/storage/wal
   (:use #:cl)
+  (:import-from #:kairos/crypto
+                #:encryption-key
+                #:encrypt
+                #:decrypt
+                #:decryption-failed)
   (:export #:wal
            #:make-wal
            #:wal-append
@@ -358,6 +460,7 @@ segment IDs, leaving the originals intact for historical queries."))
            #:wal-close
            #:wal-position
            #:wal-path
+           #:wal-encryption-key
            #:tx-record
            #:tx-record-id
            #:tx-record-datoms
@@ -541,7 +644,8 @@ enabling reverse navigation without scanning the EAVT index."))
            #:tx-assert
            #:tx-retract
            #:*transaction-datoms*
-           #:replay-wal)
+           #:replay-wal
+           #:apply-transaction)
   (:documentation
    "The transactor: single-writer, append-only, durable.
 

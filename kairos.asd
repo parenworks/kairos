@@ -14,6 +14,7 @@
   :version "0.0.1"
   :depends-on (#:bordeaux-threads
                #:ironclad
+               #:cl+ssl
                #:cl-ppcre
                #:iolib
                #:cl-conspack
@@ -27,12 +28,13 @@
     :components
     ((:file "packages")
      (:file "conditions"   :depends-on ("packages"))
+     (:file "crypto"       :depends-on ("packages" "conditions"))
      (:file "datom"        :depends-on ("packages"))
      (:file "schema"       :depends-on ("datom" "conditions"))
      (:file "cache"        :depends-on ("packages"))
      (:file "compact"      :depends-on ("datom"))
      (:module "storage"
-      :depends-on ("datom" "conditions")
+      :depends-on ("datom" "conditions" "crypto")
       :components
       ((:file "block")
        (:file "segment" :depends-on ("block"))
@@ -56,8 +58,9 @@
        (:file "planner"  :depends-on ("compiler"))
        (:file "executor" :depends-on ("planner"))))
      (:file "api"          :depends-on ("peer" "query" "transactor"))
-     (:file "wire"         :depends-on ("api" "transactor" "query"))
+     (:file "wire"         :depends-on ("api" "transactor" "query" "crypto"))
      (:file "backup"       :depends-on ("transactor" "storage" "schema"))
+     (:file "checkpoint"   :depends-on ("transactor" "storage" "index" "schema"))
      (:file "migration"    :depends-on ("transactor" "schema" "datom"))
      (:file "blob"         :depends-on ("storage" "transactor" "peer" "schema"))))))
 
@@ -83,6 +86,8 @@
      (:file "backup"    :depends-on ("packages"))
      (:file "migration" :depends-on ("packages"))
      (:file "blob"      :depends-on ("packages"))
+     (:file "crypto"    :depends-on ("packages"))
+     (:file "checkpoint" :depends-on ("packages"))
      (:file "e2e"       :depends-on ("packages"))))))
 
 (asdf:defsystem #:kairos/tools/api-doc

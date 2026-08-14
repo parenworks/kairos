@@ -201,7 +201,7 @@ tx is greater than the datom's tx and within the view's range."
 ;; ── Transactor ──
 
 (defclass transactor ()
-  ((full-db  :reader transactor-full-db :initform nil
+  ((full-db  :accessor transactor-full-db :initform nil
              :documentation "Full database basis including all datoms (assertions
 and retractions).  This is the internal state used for WAL replay and
 time-travel views.")

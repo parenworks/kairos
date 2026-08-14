@@ -104,6 +104,38 @@
                (kairos/datom:make-datom eid :person/email (format nil "w~D@x.com" eid))
                (kairos/datom:make-datom eid :person/employer (mod eid 10))))))))
 
+(defun encrypted-write-workload (n)
+  "Run N transactions through a WAL with encryption-at-rest enabled.
+Measures the crypto overhead on the write path."
+  (let* ((master (kairos/crypto:generate-master-secret))
+         (key (kairos/crypto:derive-keys master))
+         (path (format nil "/tmp/kairos-profile-enc-wal-~D.bin" (get-universal-time)))
+         (tx (kairos/transactor:make-transactor
+              :schema (make-profile-schema)
+              :wal (kairos/storage/wal:make-wal path :encryption-key key))))
+    (unwind-protect
+         (dotimes (i n)
+           (let ((eid (+ 10000 i)))
+             (kairos/transactor:transact
+              tx
+              (list (kairos/datom:make-datom eid :person/name (format nil "W~D" eid))
+                    (kairos/datom:make-datom eid :person/age (mod i 90))
+                    (kairos/datom:make-datom eid :person/email (format nil "w~D@x.com" eid))
+                    (kairos/datom:make-datom eid :person/employer (mod eid 10))))))
+      (kairos/storage/wal:wal-close (kairos/transactor:transactor-wal tx))
+      (when (probe-file path) (delete-file path)))))
+
+(defun crypto-workload (n)
+  "Pure crypto workload: encrypt+decrypt N records of 1KB each.
+Isolates the crypto cost from the database overhead."
+  (let* ((master (kairos/crypto:generate-master-secret))
+         (key (kairos/crypto:derive-keys master))
+         (plaintext (make-array 1024 :element-type '(unsigned-byte 8))))
+    (dotimes (i 1024)
+      (setf (aref plaintext i) (random 256)))
+    (dotimes (i n)
+      (kairos/crypto:decrypt (kairos/crypto:encrypt plaintext key) key))))
+
 ;; ── Profiling driver ──
 
 (defun capture-report (type max)
@@ -351,6 +383,34 @@ samples are shown to keep the graph readable."
         (emit-call-graph nodes edges (strcat *results-dir* "write-callgraph.dot")
                          :min-pct 1.0)
         (render-dot (strcat *results-dir* "write-callgraph.dot")))))
+
+  ;; Scenario 3: encrypted writes (crypto overhead on write path)
+  (multiple-value-bind (ewflat ewgraph)
+      (run-scenario "encrypted-write"
+                    (lambda () (encrypted-write-workload *write-batch*))
+                    :max-samples 8000 :sample-interval 0.005)
+    (let ((entries (parse-flat-report ewflat)))
+      (emit-bar-chart entries (strcat *results-dir* "encrypted-write-bars.dot"))
+      (render-dot (strcat *results-dir* "encrypted-write-bars.dot"))
+      (multiple-value-bind (nodes edges)
+          (parse-graph-report ewgraph)
+        (emit-call-graph nodes edges (strcat *results-dir* "encrypted-write-callgraph.dot")
+                         :min-pct 1.0)
+        (render-dot (strcat *results-dir* "encrypted-write-callgraph.dot")))))
+
+  ;; Scenario 4: pure crypto (isolate crypto cost)
+  (multiple-value-bind (cflat cgraph)
+      (run-scenario "crypto"
+                    (lambda () (crypto-workload 50000))
+                    :max-samples 8000 :sample-interval 0.001)
+    (let ((entries (parse-flat-report cflat)))
+      (emit-bar-chart entries (strcat *results-dir* "crypto-bars.dot"))
+      (render-dot (strcat *results-dir* "crypto-bars.dot"))
+      (multiple-value-bind (nodes edges)
+          (parse-graph-report cgraph)
+        (emit-call-graph nodes edges (strcat *results-dir* "crypto-callgraph.dot")
+                         :min-pct 1.0)
+        (render-dot (strcat *results-dir* "crypto-callgraph.dot")))))
 
   (format t "~&~&All outputs in ~A~%" *results-dir*)
   (force-output))

@@ -403,3 +403,101 @@ the data payload is incomplete."
       ;; The snapshot should still only see the first insert
       (is (string= "v1" (btree-lookup (make-instance 'btree :root snap :key-order :eavt) '(1 :a "x" 0))))
       (is-false (btree-lookup (make-instance 'btree :root snap :key-order :eavt) '(2 :a "y" 0))))))
+
+;; ── Encrypted block store tests ──
+
+(test encrypted-block-store-put-get
+  "Encrypted block store: PUT then GET returns the original plaintext."
+  (let* ((key (kairos/crypto:derive-keys (kairos/crypto:generate-master-secret)))
+         (backend (make-memory-block-store))
+         (store (make-encrypted-block-store backend key))
+         (data (ironclad:ascii-string-to-byte-array "Secret block data")))
+    (let ((id (block-store-put store data)))
+      (is (block-store-exists-p store id))
+      (let ((retrieved (block-store-get store id)))
+        (is (equalp data retrieved))))))
+
+(test encrypted-block-store-stores-ciphertext
+  "Encrypted block store: the underlying backend stores ciphertext, not plaintext."
+  (let* ((key (kairos/crypto:derive-keys (kairos/crypto:generate-master-secret)))
+         (backend (make-memory-block-store))
+         (store (make-encrypted-block-store backend key))
+         (data (ironclad:ascii-string-to-byte-array "Secret block data")))
+    (let ((id (block-store-put store data)))
+      ;; The backend should have ciphertext, not plaintext
+      (let ((stored (block-store-get backend id)))
+        (is-true stored)
+        (is (not (equalp data stored)))))))
+
+(test encrypted-block-store-dedup-works
+  "Encrypted block store: same plaintext produces same block-id (dedup)."
+  (let* ((key (kairos/crypto:derive-keys (kairos/crypto:generate-master-secret)))
+         (backend (make-memory-block-store))
+         (store (make-encrypted-block-store backend key))
+         (data (ironclad:ascii-string-to-byte-array "Dedup test")))
+    (let ((id1 (block-store-put store data))
+          (id2 (block-store-put store data)))
+      (is (block-id= id1 id2)))))
+
+(test encrypted-block-store-delete
+  "Encrypted block store: DELETE removes the block."
+  (let* ((key (kairos/crypto:derive-keys (kairos/crypto:generate-master-secret)))
+         (backend (make-memory-block-store))
+         (store (make-encrypted-block-store backend key))
+         (data (ironclad:ascii-string-to-byte-array "Temp data")))
+    (let ((id (block-store-put store data)))
+      (block-store-delete store id)
+      (is-false (block-store-get store id)))))
+
+;; ── Encrypted WAL tests ──
+
+(defun make-test-datom ()
+  "Create a simple datom for WAL testing."
+  (kairos/datom:make-datom 1 :test/attr "value" 0 t))
+
+(test encrypted-wal-append-read
+  "Encrypted WAL: append then read returns the same records."
+  (let* ((key (kairos/crypto:derive-keys (kairos/crypto:generate-master-secret)))
+         (path "/tmp/kairos-test-enc-wal.bin")
+         (wal (make-wal path :encryption-key key)))
+    (unwind-protect
+         (progn
+           (wal-append wal (list (make-test-datom)))
+           (wal-append wal (list (make-test-datom)))
+           (let ((records (wal-read wal)))
+             (is (= (length records) 2))
+             (is (= (tx-record-id (first records)) 1))
+             (is (= (tx-record-id (second records)) 2))))
+      (wal-close wal)
+      (delete-file path))))
+
+(test encrypted-wal-stores-ciphertext
+  "Encrypted WAL: the file on disk contains ciphertext, not plaintext."
+  (let* ((key (kairos/crypto:derive-keys (kairos/crypto:generate-master-secret)))
+         (path "/tmp/kairos-test-enc-wal-raw.bin")
+         (wal (make-wal path :encryption-key key)))
+    (unwind-protect
+         (progn
+           (wal-append wal (list (make-test-datom)))
+           ;; Read the raw file bytes and check it doesn't contain plaintext
+           (with-open-file (stream path :element-type '(unsigned-byte 8))
+             (let ((data (make-array (file-length stream)
+                                     :element-type '(unsigned-byte 8))))
+               (read-sequence data stream)
+               ;; The attribute name :test/attr should NOT appear in plaintext
+               (is (not (search (ironclad:ascii-string-to-byte-array "test/attr") data))))))
+      (wal-close wal)
+      (delete-file path))))
+
+(test unencrypted-wal-still-works
+  "WAL without encryption key still works (backwards compatibility)."
+  (let* ((path "/tmp/kairos-test-plain-wal.bin")
+         (wal (make-wal path)))
+    (unwind-protect
+         (progn
+           (wal-append wal (list (make-test-datom)))
+           (let ((records (wal-read wal)))
+             (is (= (length records) 1))
+             (is (= (tx-record-id (first records)) 1))))
+      (wal-close wal)
+      (delete-file path))))

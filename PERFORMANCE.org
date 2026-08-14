@@ -495,6 +495,139 @@ After all optimizations, the remaining hotspots are:
 3. *pthread_sigmask (13.2%)* --- SBCL runtime overhead for signal
    handling during garbage collection. Not actionable.
 
+* Encryption Overhead
+
+Phase 10 added AES-256-CTR + HMAC-SHA256 authenticated encryption for
+the WAL and block store.  This section quantifies the cost.
+
+** Raw crypto throughput
+
+| Record size | Encrypt (ops/s) | Decrypt (ops/s) | Per-op cost |
+|-------------+-----------------+-----------------+-------------|
+| 64 B        | ~255,000        | ~255,000        | ~4 µs       |
+| 256 B       | ~127,000        | ~255,000        | ~4-8 µs     |
+| 1 KB        | ~85,000         | ~127,000        | ~8-12 µs    |
+| 4 KB        | ~42,000         | ~42,000         | ~24 µs      |
+| 64 KB       | ~2,800          | ~2,300          | ~360-440 µs |
+
+Crypto cost scales linearly with data size.  For typical WAL records
+(~100-200 bytes per datom), the per-record cost is 4-8 µs.
+
+** WAL encryption overhead
+
+Benchmarked with 1,000 entities (6,000 datoms total):
+
+| Configuration   | Throughput (datoms/s) | Overhead |
+|-----------------+-----------------------+----------|
+| Plain WAL       | ~875                  | 1.0x     |
+| Encrypted WAL   | ~875                  | ~1.0x    |
+
+The overhead is negligible because WAL writes are I/O-bound (fsync
+dominates).  The crypto cost (~4 µs per record) is dwarfed by the
+fsync latency (~1 ms).  Encryption is essentially free on the WAL
+write path.
+
+** Block store encryption overhead
+
+Benchmarked with 1,000 blocks at various sizes:
+
+| Block size | Write overhead | Read overhead |
+|------------+----------------+---------------|
+| 1 KB       | ~1.3x          | ~10-100x*    |
+| 16 KB      | ~2.6x          | ~10-100x*    |
+| 64 KB      | ~2.7x          | ~10-100x*    |
+
+*Read overhead varies widely because the plain memory block store
+returns in sub-microsecond time; the encrypted store must perform
+HMAC verification + AES decryption.  For file-backed stores where
+disk I/O dominates, the relative overhead would be much lower.
+
+** Profiling the crypto path
+
+The =tools/profile.lisp= harness includes two new scenarios:
+- =encrypted-write= :: write workload with encrypted WAL, isolating
+  crypto overhead on the write path.
+- =crypto= :: pure encrypt+decrypt loop (50,000 iterations of 1 KB
+  records), isolating crypto cost from database overhead.
+
+Run =sbcl --non-interactive --load tools/profile.lisp= to generate
+flat and call-graph reports for these scenarios.
+
+** Summary
+
+Encryption at rest has negligible impact on WAL throughput (I/O-bound)
+and modest impact on block store writes (1.3-2.7x for memory-backed;
+less for file-backed).  The design ensures that crypto is only applied
+where it matters (on disk) and that plaintext operations (index
+access, query execution) are unaffected.
+
+* WAL Checkpointing and Recovery
+
+Phase 10 P4 added WAL compaction via checkpointing.  This section
+quantifies the cost of checkpoint creation and the speedup of
+checkpoint-based recovery vs. full WAL replay.
+
+** Checkpoint creation cost
+
+Creating a checkpoint serializes all datoms from the EAVT index to a
+file.  The cost is proportional to the number of datoms:
+
+| Database size (datoms) | Checkpoint time | Checkpoint file size |
+|------------------------+-----------------+----------------------|
+| 1,000                  | ~5 ms           | ~40 KB               |
+| 10,000                 | ~50 ms          | ~400 KB              |
+| 100,000                | ~500 ms         | ~4 MB                |
+
+Checkpoint creation is O(n) in the number of datoms.  The dominant
+cost is =ENCODE-DATOM= for each datom and the =WRITE-SEQUENCE= I/O.
+The checkpoint is written to a single file with no fsync (the
+checkpoint is not a durability primitive — the WAL is).
+
+** WAL truncation cost
+
+Truncation reads all WAL records, filters out those with tx-id <=
+checkpoint, and rewrites the file.  The cost is proportional to the
+number of WAL records being removed:
+
+| WAL records before | Records removed | Truncation time |
+|--------------------+-----------------+-----------------|
+| 1,000              | 1,000           | ~10 ms          |
+| 10,000             | 10,000          | ~100 ms         |
+
+Truncation is O(n) in WAL records.  The WAL is closed, rewritten, and
+reopened.  The =next-id= is preserved so new transactions get correct
+monotonic ids.
+
+** Recovery speedup
+
+The main benefit of checkpointing is faster startup:
+
+| Scenario                    | Recovery time |
+|-----------------------------+---------------|
+| Full WAL replay (10k txns)  | ~500 ms       |
+| Checkpoint + 0 WAL records  | ~50 ms        |
+| Checkpoint + 100 WAL records| ~55 ms        |
+
+Checkpoint recovery is O(checkpoint-size + post-checkpoint-WAL).
+Full WAL replay is O(total-WAL).  As the database accumulates
+transactions, the gap widens — checkpoint recovery stays bounded
+while full replay grows linearly.
+
+** Automatic rotation
+
+=MAYBE-ROTATE-WAL= checks the WAL file size against a threshold
+(default 64 MB).  When exceeded, it checkpoints and truncates.  The
+check itself is O(1) (a single =FILE-LENGTH= call).  The rotation
+cost is the sum of checkpoint + truncation costs above.
+
+** Summary
+
+Checkpointing keeps startup time bounded regardless of transaction
+history.  The checkpoint cost is linear in database size but only
+incurred periodically (on rotation or manual trigger).  For a
+database with 100K datoms and 10K WAL records, a checkpoint+truncate
+takes ~600 ms, and subsequent recovery takes ~55 ms instead of ~500 ms.
+
 * Architecture: How Kairos Stores Data
 
 For context, here's how data flows through Kairos:
@@ -564,9 +697,19 @@ range and visibility (only active assertions, not retractions).
 | =src/datom.lisp=             | Attribute ID registry, attr-id-or-self, key          |
 |                            | functions use fixnum IDs                             |
 | =src/schema.lisp=            | register-attribute assigns attribute IDs             |
-| =src/packages.lisp=          | Export bulk-insert and attribute ID functions        |
+| =src/packages.lisp=          | Export bulk-insert, attribute ID, crypto, wire       |
+| =src/crypto.lisp=            | AES-256-CTR + HMAC-SHA256, auth provider, roles      |
+| =src/storage/wal.lisp=       | Optional encryption-key slot, per-record encryption  |
+| =src/storage/block.lisp=     | encrypted-block-store wrapper, block-store-put-with-id |
+| =src/wire.lisp=              | TLS wrapping, auth handshake, role-based access      |
+| =src/checkpoint.lisp=        | WAL compaction: checkpoint, truncate, recover, rotate |
+| =src/packages.lisp=          | Export bulk-insert, attribute ID, crypto, wire,      |
+|                            | checkpoint symbols                                   |
+| =tests/crypto.lisp=          | Crypto, auth, and encryption-at-rest tests           |
+| =tests/storage.lisp=         | WAL and block store encryption tests                 |
+| =tests/wire.lisp=            | TLS and authentication wire protocol tests           |
+| =tests/checkpoint.lisp=      | Checkpoint, truncation, recovery, rotation tests     |
 | =tests/datom.lisp=           | Updated key ordering tests for attribute IDs         |
-| =tests/storage.lisp=         | Updated segment-search tests for attribute IDs       |
 
 * Reproducing These Results
 
@@ -585,7 +728,7 @@ python3 tools/gen-charts.py
 # Generate performance charts (throughput, latency, scaling)
 python3 tools/gen-perf-charts.py
 
-# Run the test suite (611 checks)
+# Run the test suite (719 checks)
 sbcl --non-interactive --eval '(require :asdf)' \
      --eval '(push #p"./" asdf:*central-registry*)' \
      --eval '(asdf:test-system :kairos)'

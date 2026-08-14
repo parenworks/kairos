@@ -94,6 +94,16 @@ doesn't (e.g. corrupt index reference)."))
 If a block with the same hash already exists, the existing block is
 returned unchanged - PUT is idempotent."))
 
+(defgeneric block-store-put-with-id (store block-id data)
+  (:documentation
+   "Store DATA in STORE under the given BLOCK-ID.
+This is used by ENCRYPTED-BLOCK-STORE to store ciphertext under a
+plaintext-derived block-id.  The default implementation computes
+the block-id from DATA and stores it, ignoring BLOCK-ID — subclasses
+that need to support external block-ids should override this.")
+  (:method ((store block-store) block-id data)
+    (block-store-put store data)))
+
 (defgeneric block-store-exists-p (store block-id)
   (:documentation
    "Return T if STORE contains a block with the given BLOCK-ID."))
@@ -132,6 +142,11 @@ the Lisp image exits."))
     (setf (gethash (block-id-hash id) (memory-block-store-table store))
           data)
     id))
+
+(defmethod block-store-put-with-id ((store memory-block-store) block-id data)
+  (setf (gethash (block-id-hash block-id) (memory-block-store-table store))
+        data)
+  block-id)
 
 (defmethod block-store-exists-p ((store memory-block-store) block-id)
   (nth-value 1 (gethash (block-id-hash block-id)
@@ -215,6 +230,18 @@ filename."
           (write-sequence data stream))))
     id))
 
+(defmethod block-store-put-with-id ((store file-block-store) block-id data)
+  (let ((hex (block-id-string block-id)))
+    (ensure-shard-dir store (subseq hex 0 2))
+    (let ((path (block-file-path store block-id)))
+      (unless (probe-file path)
+        (with-open-file (stream path :direction :output
+                                :element-type '(unsigned-byte 8)
+                                :if-exists :supersede
+                                :if-does-not-exist :create)
+          (write-sequence data stream))))
+    block-id))
+
 (defmethod block-store-exists-p ((store file-block-store) block-id)
   (probe-file (block-file-path store block-id)))
 
@@ -242,6 +269,60 @@ filename."
 (defun pathname-directory-pathname (path)
   "Return the pathname of the directory containing PATH."
   (make-pathname :directory (pathname-directory path)))
+
+;; ── Encrypted block store ──
+
+(defclass encrypted-block-store (block-store)
+  ((backend :initarg :backend :reader encrypted-block-store-backend
+            :documentation "The underlying BLOCK-STORE that stores
+encrypted blocks.")
+   (key :initarg :encryption-key :reader encrypted-block-store-key
+        :documentation "KAIROS/CRYPTO:ENCRYPTION-KEY for encrypting
+and decrypting block data."))
+  (:documentation
+   "A block store wrapper that encrypts data at rest.
+
+Wraps any underlying BLOCK-STORE (memory, file, etc.) and transparently
+encrypts block data before writing and decrypts after reading.  The
+content hash (BLOCK-ID) is computed on the *plaintext* data, so
+deduplication and integrity verification work the same as without
+encryption.  Only the stored bytes are encrypted.
+
+Encryption: AES-256-CTR + HMAC-SHA256 (authenticated encryption via
+KAIROS/CRYPTO:ENCRYPT/DECRYPT).  Each block gets its own nonce, so
+identical plaintext blocks produce different ciphertexts (but the same
+block-id, since the hash is on plaintext)."))
+
+(defun make-encrypted-block-store (backend encryption-key)
+  "Create an ENCRYPTED-BLOCK-STORE wrapping BACKEND with ENCRYPTION-KEY.
+The underlying BACKEND stores encrypted bytes; the content hash is
+computed on plaintext before encryption."
+  (make-instance 'encrypted-block-store :backend backend
+                                       :encryption-key encryption-key))
+
+(defmethod block-store-get ((store encrypted-block-store) block-id)
+  (let ((ciphertext (block-store-get (encrypted-block-store-backend store)
+                                      block-id)))
+    (when ciphertext
+      (kairos/crypto:decrypt ciphertext (encrypted-block-store-key store)))))
+
+(defmethod block-store-put ((store encrypted-block-store) data)
+  ;; Hash the plaintext to get the block-id
+  (let ((id (make-block-id data))
+        (ciphertext (kairos/crypto:encrypt data
+                                            (encrypted-block-store-key store))))
+    ;; Store the ciphertext under the plaintext-derived id
+    (block-store-put-with-id (encrypted-block-store-backend store) id ciphertext)
+    id))
+
+(defmethod block-store-exists-p ((store encrypted-block-store) block-id)
+  (block-store-exists-p (encrypted-block-store-backend store) block-id))
+
+(defmethod block-store-delete ((store encrypted-block-store) block-id)
+  (block-store-delete (encrypted-block-store-backend store) block-id))
+
+(defmethod block-store-list ((store encrypted-block-store) &optional prefix)
+  (block-store-list (encrypted-block-store-backend store) prefix))
 
 (defparameter *default-block-size* 65536
   "Target size in bytes for a single block.  Segments are chunked into

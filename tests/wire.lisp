@@ -162,3 +162,85 @@ then clean up."
       (let ((basis (kairos/wire:client-sync client)))
         (is (>= basis 2)))
       (kairos/wire:client-disconnect client))))
+
+;; ── Authentication tests ──
+
+(defmacro with-auth-wire-server ((server-var port) &body body)
+  "Start a wire server with an auth provider for testing, in a background thread.
+The provider has two users: alice (admin) and bob (read-only)."
+  `(let ((schema (make-schema
+                  (make-instance 'attribute
+                                 :name :person/name :type +type-string+
+                                 :cardinality +card-one+)))
+         (tx (make-transactor :schema (make-schema
+                                       (make-instance 'attribute
+                                                      :name :person/name :type +type-string+
+                                                      :cardinality +card-one+)))))
+     (transact tx (list (make-datom 1 :person/name "Alice")))
+     (let* ((provider (make-instance 'kairos/crypto:auth-provider))
+            (,server-var (make-wire-server tx
+                                          :schema schema
+                                          :port ,port
+                                          :auth-provider provider)))
+       (kairos/crypto:add-token provider "alice" "secret123" :admin)
+       (kairos/crypto:add-token provider "bob" "pass456" :read-only)
+       (start-server ,server-var)
+       (let ((thread (start-server-thread ,server-var)))
+         (sleep 0.1)
+         (unwind-protect
+              (progn ,@body)
+           (stop-server ,server-var)
+           (bt:destroy-thread thread))))))
+
+(test wire-auth-valid-credentials
+  "Client with valid credentials can authenticate and perform operations."
+  (with-auth-wire-server (server 14250)
+    (let ((client (make-wire-client :port 14250
+                                    :auth-id "alice" :auth-secret "secret123")))
+      (client-connect client)
+      ;; Should be able to query (admin can do everything)
+      (let ((rows (client-query client
+                                 '(q :select (?name)
+                                     :where ((?p :person/name ?name))))))
+        (is (= 1 (length rows))))
+      (client-disconnect client))))
+
+(test wire-auth-read-only-cannot-transact
+  "Read-only client cannot transact."
+  (with-auth-wire-server (server 14251)
+    (let ((client (make-wire-client :port 14251
+                                    :auth-id "bob" :auth-secret "pass456")))
+      (client-connect client)
+      ;; Should be able to query
+      (let ((rows (client-query client
+                                 '(q :select (?name)
+                                     :where ((?p :person/name ?name))))))
+        (is (= 1 (length rows))))
+      ;; Should NOT be able to transact
+      (signals error
+        (client-transact client (list (make-datom 2 :person/name "Bob"))))
+      (client-disconnect client))))
+
+(test wire-auth-unauthenticated-rejected
+  "Client without auth is rejected for non-ping operations."
+  (with-auth-wire-server (server 14252)
+    (let ((client (make-wire-client :port 14252)))
+      (client-connect client)
+      ;; Ping should work without auth
+      (is (eq :pong (client-ping client)))
+      ;; Query should fail
+      (signals error
+        (client-query client
+                       '(q :select (?name)
+                           :where ((?p :person/name ?name)))))
+      (client-disconnect client))))
+
+(test wire-auth-invalid-credentials-rejected
+  "Client with invalid credentials cannot authenticate."
+  (with-auth-wire-server (server 14253)
+    (let ((client (make-wire-client :port 14253
+                                    :auth-id "alice" :auth-secret "wrong")))
+      ;; Auth fails during connect, so connect signals an error
+      (signals error
+        (client-connect client))
+      (client-disconnect client))))

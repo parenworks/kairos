@@ -125,10 +125,11 @@ kairos (public API)
     ├── kairos/conditions     error conditions + restarts
     ├── kairos/cache          LRU segment cache (thread-safe)
     ├── kairos/compact        compact datom representation (GC tuning)
+    ├── kairos/crypto         AES-256-CTR + HMAC-SHA256 encryption, auth
     ├── kairos/storage/
-    │   ├── block             content-addressed block store
+    │   ├── block             content-addressed block store (+ encrypted)
     │   ├── segment           immutable index segments
-    │   ├── wal               write-ahead log
+    │   ├── wal               write-ahead log (+ encrypted)
     │   └── btree             persistent B-trees
     ├── kairos/index/
     │   ├── eavt              Entity, Attribute, Value, Tx
@@ -138,8 +139,9 @@ kairos (public API)
     ├── kairos/transactor     single-writer transaction engine + leases
     ├── kairos/peer           in-process reader with cache + blob fetch
     ├── kairos/blob           content-addressed binary file storage
-    ├── kairos/wire           TCP wire protocol (iolib + cl-conspack)
+    ├── kairos/wire           TLS wire protocol (iolib + cl+ssl + auth)
     ├── kairos/backup         backup and restore utilities
+    ├── kairos/checkpoint     WAL compaction via checkpointing
     ├── kairos/migration      schema migration tooling
     └── kairos/query/
         ├── parser            Datalog query parser
@@ -298,6 +300,118 @@ The query engine has four stages:
 Rules are inlined into queries before planning.  Recursive rules are
 detected and evaluated with semi-naive evaluation.
 
+* Security
+
+Kairos provides two layers of cryptographic protection: encryption at
+rest for persistent storage, and TLS with authentication for network
+access.
+
+** Encryption at rest
+
+The =KAIROS/CRYPTO= module provides authenticated encryption using
+AES-256-CTR for confidentiality and HMAC-SHA256 for integrity
+(encrypt-then-MAC construction).  This approach was chosen over
+AES-256-GCM because ironclad's CTR mode is well-tested and the
+encrypt-then-MAC composition provides stronger integrity guarantees
+than MAC-then-encrypt.
+
+*** Key management
+
+Keys are derived from a master secret using HKDF-like extraction:
+- =GENERATE-MASTER-SECRET= creates a random 32-byte secret.
+- =DERIVE-KEYS= splits the master into independent AES and HMAC keys.
+- =MAKE-ENCRYPTION-KEY-FROM-FILE= / =-FROM-ENV= load from operational
+  sources.
+
+The =ENCRYPTION-KEY= struct holds both keys and is passed explicitly
+to storage constructors.  Keys are never stored alongside ciphertext.
+
+*** WAL encryption
+
+Each WAL record is independently encrypted with a per-record nonce
+(12 bytes, prepended to ciphertext).  On read, the HMAC is verified
+before decryption; tampered records raise =DECRYPTION-FAILED=.
+
+*** Block store encryption
+
+The =ENCRYPTED-BLOCK-STORE= wraps any block store backend
+(memory, file, etc.).  Content hashes are computed on plaintext to
+preserve deduplication and integrity verification.  Only ciphertext is
+written to the underlying store.  This design means:
+- Block IDs are deterministic (same plaintext → same ID).
+- Dedup works across encrypted stores.
+- Tampering is detected on read via HMAC mismatch.
+
+** TLS and authentication
+
+The wire protocol (=KAIROS/WIRE=) supports TLS encryption via
+cl+ssl, wrapping iolib sockets.  When TLS is enabled:
+- Server presents a certificate; client verifies against a CA.
+- Both sides negotiate cipher suites via OpenSSL.
+
+*** Authentication handshake
+
+After TLS setup, the client sends an =AUTH= message with an
+identity and secret.  The server's =AUTH-PROVIDER= verifies the
+credentials and returns the assigned role.  All operations before
+successful auth are rejected.
+
+*** Authorization
+
+Roles are enforced per-operation:
+- =:ADMIN= :: transact, query, sync, admin operations.
+- =:READ-WRITE= :: transact, query, sync.
+- =:READ-ONLY= :: query only.
+
+The =ROLE-ALLOWS-P= generic function checks whether a role permits an
+operation.  The wire server calls this before dispatching any request.
+
+* WAL checkpointing
+
+The WAL grows forever as transactions are committed.  After millions of
+transactions, startup (WAL replay) becomes slow.  The =KAIROS/CHECKPOINT=
+module solves this by serializing the current database basis to a file,
+allowing old WAL records to be truncated.
+
+** Checkpoint format
+
+A checkpoint file (=mydb.ckpt= next to =mydb.log=) contains:
+
+#+begin_src
+[4-byte magic: KCPT]
+[4-byte version: 1]
+[8-byte tx-id]              ; transaction id at checkpoint point
+[8-byte schema-size]        ; schema (cl-conspack encoded)
+[8-byte datom-count]        ; all datoms from all indexes
+[for each datom:
+  [4-byte encoded-length]
+  [N bytes: encode-datom]]  ; same encoding as WAL records
+#+end_src
+
+All datoms (assertions and retractions) from the EAVT index are
+serialized, so time-travel views work correctly after recovery.
+
+** Truncation
+
+After a checkpoint at tx-id N, =TRUNCATE-WAL= rewrites the WAL file
+keeping only records with tx-id > N.  The WAL's =next-id= is preserved
+across truncation so new transactions continue with correct monotonic
+ids.
+
+** Recovery
+
+On startup, =MAKE-TRANSACTOR-WITH-CHECKPOINT= checks for a checkpoint
+file.  If found, it loads the basis from the checkpoint and replays
+only WAL records with tx-id > checkpoint-tx-id.  If no checkpoint
+exists, it falls back to full WAL replay (same as =MAKE-TRANSACTOR=).
+
+** Rotation
+
+=MAYBE-ROTATE-WAL= checks the WAL file size against a configurable
+threshold (default 64 MB).  When exceeded, it automatically
+checkpoints and truncates.  This keeps the WAL bounded without manual
+intervention.
+
 * Time travel
 
 Because data is never mutated — only asserted or retracted in
@@ -314,10 +428,11 @@ are visible based on transaction ids.
 * Dependencies
 
 - =bordeaux-threads= :: portable threading (locks for transactor and cache).
-- =ironclad= :: SHA-256 hashing for content-addressed blocks.
+- =ironclad= :: SHA-256 hashing, AES-256-CTR, HMAC-SHA256 for crypto.
 - =cl-ppcre= :: regular expressions (used in query predicates: re-match, like).
 - =iolib= :: TCP socket interface for the wire protocol.
 - =cl-conspack= :: binary serialization for wire protocol messages.
+- =cl+ssl= :: TLS encryption for the wire protocol.
 - =babel= :: UTF-8 string encoding/decoding for datom values.
 - =ieee-floats= :: IEEE 754 float encoding for datom binary format.
 - =cl-fad= :: filesystem walk for file block store enumeration.

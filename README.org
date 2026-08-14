@@ -28,6 +28,16 @@ engine.
   all written in CL.  No foreign database.
 - *Interactive development* :: hot-patch the transactor, redefine
   schema at the REPL, inspect live indexes.
+- *Encryption at rest* :: AES-256-CTR + HMAC-SHA256 authenticated
+  encryption for the WAL and block store.  Keys derived from a master
+  secret, loaded from file or environment variable.
+- *TLS wire protocol* :: encrypted client-server connections via
+  cl+ssl, with token-based authentication and role-based access
+  control (admin, read-write, read-only).
+- *WAL checkpointing* :: periodic checkpoints serialize the full
+  database basis to disk, allowing WAL truncation.  Keeps startup
+  time bounded regardless of transaction history.  Automatic rotation
+  when WAL exceeds a configurable size threshold.
 
 * Quick start
 
@@ -77,6 +87,117 @@ engine.
 (kairos:disconnect)
 #+end_src
 
+* Security
+
+Kairos supports two layers of cryptographic protection:
+
+** Encryption at rest
+
+The WAL and block store can be transparently encrypted using
+AES-256-CTR with HMAC-SHA256 authentication (encrypt-then-MAC).  This
+satisfies regulatory requirements for data-at-rest protection
+(HIPAA, SOC2, GDPR).
+
+#+begin_src lisp
+;; Load the crypto module
+(asdf:load-system :kairos)
+
+;; Derive keys from a master secret
+(defparameter *key* (kairos/crypto:derive-keys
+                     (kairos/crypto:generate-master-secret)))
+
+;; Or load from a key file / environment variable
+;; (kairos/crypto:make-encryption-key-from-file "/path/to/key")
+;; (kairos/crypto:make-encryption-key-from-env "KAIROS_KEY")
+
+;; Create an encrypted WAL
+(defparameter *wal* (kairos/storage/wal:make-wal "/data/wal.bin"
+                                                   :encryption-key *key*))
+
+;; Create an encrypted block store (wraps any backend)
+(defparameter *store* (kairos/storage/block:make-encrypted-block-store
+                       (kairos/storage/block:make-file-block-store "/data/blocks")
+                       *key*))
+#+end_src
+
+The encrypted block store computes content hashes on plaintext (for
+deduplication and integrity) but stores ciphertext on disk.  Tampered
+records are detected on read via HMAC verification.
+
+** TLS and authentication
+
+The wire protocol supports TLS encryption and token-based
+authentication with role-based access control.
+
+#+begin_src lisp
+;; Server with TLS and authentication
+(defparameter *auth* (kairos/crypto:make-auth-provider))
+(kairos/crypto:add-token *auth* "admin-key" "admin-secret" :admin)
+(kairos/crypto:add-token *auth* "reader-key" "reader-secret" :read-only)
+
+(defparameter *server*
+  (kairos/wire:make-wire-server
+   :transactor *tx*
+   :port 4242
+   :tls t
+   :cert-file "/path/to/cert.pem"
+   :key-file "/path/to/key.pem"
+   :auth-provider *auth*))
+
+;; Client with TLS and authentication
+(defparameter *client*
+  (kairos/wire:make-wire-client
+   :host "localhost"
+   :port 4242
+   :tls t
+   :cert-file "/path/to/ca.pem"
+   :auth-id "admin-key"
+   :auth-secret "admin-secret"))
+#+end_src
+
+Roles enforce operation-level authorization:
+- =:admin= :: all operations (transact, query, sync, admin)
+- =:read-write= :: transact, query, sync
+- =:read-only= :: query only
+
+See =docs/API.org= for the full =kairos/crypto= and =kairos/wire= API
+reference.
+
+* WAL checkpointing
+
+The WAL grows forever as transactions are committed.  After millions of
+transactions, startup (WAL replay) becomes slow.  Checkpointing solves
+this by serializing the current database basis to a file, allowing old
+WAL records to be truncated.
+
+#+begin_src lisp
+;; Manual checkpoint + truncate
+(kairos/checkpoint:checkpoint-and-truncate *tx*)
+;; => (values tx-id records-kept records-removed)
+
+;; Recover from checkpoint on startup (instead of full WAL replay)
+(defparameter *tx*
+  (kairos/checkpoint:make-transactor-with-checkpoint
+   "/data/mydb.log"
+   :schema *schema*))
+;; Loads checkpoint (if any), replays only post-checkpoint WAL records
+
+;; Automatic rotation: checkpoint+truncate when WAL exceeds 64 MB
+(kairos/checkpoint:maybe-rotate-wal *tx*)
+;; => T if rotation occurred, NIL otherwise
+
+;; Custom threshold
+(kairos/checkpoint:maybe-rotate-wal *tx* :max-size (* 128 1024 1024))
+#+end_src
+
+The checkpoint file sits next to the WAL (=mydb.ckpt= next to
+=mydb.log=).  On recovery, the transactor loads the checkpoint and
+replays only WAL records with tx-id > checkpoint tx-id.  Time-travel
+queries work correctly after recovery because all datoms (including
+retractions) are serialized in the checkpoint.
+
+See =docs/API.org= for the full =kairos/checkpoint= API reference.
+
 * Project structure
 
 #+begin_src
@@ -92,11 +213,12 @@ kairos/
 │   ├── schema.lisp     Attribute and schema definitions
 │   ├── cache.lisp      LRU segment cache (thread-safe)
 │   ├── compact.lisp    Compact datom representation (GC tuning)
+│   ├── crypto.lisp     AES-256-CTR + HMAC-SHA256 encryption, auth
 │   ├── api.lisp        Public API (re-exports)
 │   ├── storage/
-│   │   ├── block.lisp      Content-addressed block store
+│   │   ├── block.lisp      Content-addressed block store (+ encrypted)
 │   │   ├── segment.lisp    Immutable index segments
-│   │   ├── wal.lisp        Write-ahead log
+│   │   ├── wal.lisp        Write-ahead log (+ encrypted)
 │   │   └── btree.lisp      Persistent B-trees
 │   ├── index/
 │   │   ├── eavt.lisp       EAVT index
@@ -106,7 +228,8 @@ kairos/
 │   ├── transactor.lisp Single-writer transaction engine + leases
 │   ├── peer.lisp       In-process reader with cache + blob fetch
 │   ├── blob.lisp       Content-addressed binary file storage
-│   ├── wire.lisp       TCP wire protocol (iolib + cl-conspack)
+│   ├── wire.lisp       TLS wire protocol (iolib + cl+ssl + auth)
+│   ├── checkpoint.lisp WAL compaction via checkpointing
 │   ├── backup.lisp     Backup and restore utilities
 │   ├── migration.lisp  Schema migration tooling
 │   └── query/
@@ -143,12 +266,13 @@ the generated reference, so the gap is always visible.
 - SBCL (recommended) or another modern CL implementation
 - ASDF 3+
 - bordeaux-threads, ironclad, cl-ppcre, iolib, cl-conspack, babel,
-  ieee-floats, cl-fad, sb-posix
+  ieee-floats, cl-fad, sb-posix, cl+ssl
 
 * Status
 
-Kairos is feature-complete through Phase 8 with 611 passing tests.
-See =TODO.org= for the full task list and progress.
+Kairos is feature-complete through Phase 10 P4 (security hardening +
+WAL checkpointing) with 719 passing tests.  See =TODO.org= for the
+full task list and progress.
 
 * License
 

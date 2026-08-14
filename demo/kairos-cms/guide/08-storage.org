@@ -183,6 +183,119 @@ On startup, if a WAL file exists, Kairos replays it to restore any transactions 
 
 The recovery process reads each transaction record from the WAL using =wal-read=, applies the datoms to the indexes, and advances the transaction ID counter. Records that were partially written (due to a crash mid-append) are detected and truncated.
 
+* Encryption at Rest
+
+Kairos supports transparent encryption of the WAL and block store using AES-256-CTR with HMAC-SHA256 authentication (encrypt-then-MAC). This satisfies regulatory requirements for data-at-rest protection (HIPAA, SOC2, GDPR).
+
+The =kairos/crypto= package provides the encryption primitives:
+
+** Key Management
+
+#+begin_src lisp
+;; Generate a random master secret
+(defparameter *secret* (kairos/crypto:generate-master-secret))
+;; => #<vector of 32 random bytes>
+
+;; Derive independent AES and HMAC keys from the master secret
+(defparameter *key* (kairos/crypto:derive-keys *secret*))
+;; => #<encryption-key with AES-256 + HMAC-SHA256 keys>
+
+;; Or load from a key file
+(defparameter *key* (kairos/crypto:make-encryption-key-from-file "/path/to/key"))
+
+;; Or from an environment variable
+(defparameter *key* (kairos/crypto:make-encryption-key-from-env "KAIROS_MASTER_KEY"))
+#+end_src
+
+** Encrypted WAL
+
+Pass an =:encryption-key= when creating the WAL:
+
+#+begin_src lisp
+(defparameter *wal*
+  (kairos/storage/wal:make-wal "/data/mydb/wal.log"
+                                :encryption-key *key*))
+#+end_src
+
+Each WAL record is independently encrypted with a per-record nonce. On read, the HMAC is verified before decryption; tampered records raise =kairos/crypto:decryption-failed=.
+
+** Encrypted Block Store
+
+The =encrypted-block-store= wrapper encrypts any block store backend:
+
+#+begin_src lisp
+;; Wrap a file block store with encryption
+(defparameter *store*
+  (kairos/storage/block:make-encrypted-block-store
+   (kairos/storage/block:make-file-block-store :path "/data/mydb/blocks/")
+   *key*))
+#+end_src
+
+Content hashes are computed on plaintext (for deduplication and integrity), but only ciphertext is written to disk. Tampered blocks are detected on read via HMAC verification.
+
+* WAL Checkpointing
+
+The WAL grows forever as transactions are committed. After millions of transactions, startup (WAL replay) becomes slow. Checkpointing solves this by serializing the current database basis to a file, allowing old WAL records to be truncated.
+
+The =kairos/checkpoint= package provides the checkpointing API:
+
+** Creating a Checkpoint
+
+#+begin_src lisp
+;; Create a checkpoint (serializes all datoms + schema to a .ckpt file)
+(kairos/checkpoint:create-checkpoint *tx*)
+;; => 42  (the tx-id at which the checkpoint was taken)
+
+;; Checkpoint + truncate the WAL in one call
+(kairos/checkpoint:checkpoint-and-truncate *tx*)
+;; => (values 42 0 42)  ; tx-id, records-kept, records-removed
+#+end_src
+
+The checkpoint file is written next to the WAL (=mydb.ckpt= next to =mydb.log=).
+
+** Recovering from a Checkpoint
+
+On startup, use =make-transactor-with-checkpoint= instead of =make-transactor=:
+
+#+begin_src lisp
+;; Recover from checkpoint + replay only post-checkpoint WAL records
+(defparameter *tx*
+  (kairos/checkpoint:make-transactor-with-checkpoint
+   "/data/mydb/wal.log"
+   :schema *schema*))
+#+end_src
+
+If a checkpoint exists, the basis is loaded from it and only WAL records with tx-id > checkpoint-tx-id are replayed. If no checkpoint exists, all WAL records are replayed (same as =make-transactor=).
+
+** Automatic WAL Rotation
+
+=MAYBE-ROTATE-WAL= checks the WAL file size and automatically checkpoints + truncates when it exceeds a threshold:
+
+#+begin_src lisp
+;; Check if WAL exceeds 64 MB (default) and rotate if so
+(kairos/checkpoint:maybe-rotate-wal *tx*)
+;; => T if rotation occurred, NIL otherwise
+
+;; Custom threshold (128 MB)
+(kairos/checkpoint:maybe-rotate-wal *tx* :max-size (* 128 1024 1024))
+#+end_src
+
+The default threshold is =kairos/checkpoint:*default-max-wal-size*= (64 MB).
+
+** Checkpoint API Reference
+
+| Function                          | Purpose                                        |
+|-----------------------------------+------------------------------------------------|
+| =create-checkpoint=                 | Serialize basis to .ckpt file                  |
+| =load-checkpoint=                   | Load checkpoint from file                      |
+| =checkpoint-and-truncate=           | Checkpoint + truncate WAL in one call          |
+| =truncate-wal=                      | Remove WAL records <= checkpoint tx-id         |
+| =recover-from-checkpoint=           | Load checkpoint + replay post-checkpoint WAL   |
+| =make-transactor-with-checkpoint=   | Create transactor with checkpoint recovery     |
+| =maybe-rotate-wal=                  | Auto-checkpoint+truncate when WAL is too large |
+| =checkpoint-exists-p=               | Check if checkpoint file exists                |
+| =checkpoint-path=                   | Derive .ckpt path from WAL path                |
+
 * B-trees
 
 The B-tree is the core persistent data structure used for indexes. The =kairos/storage/btree= package provides both mutable and persistent B-tree implementations. See the [[file:06-indexes.org][Indexes]] chapter for the full B-tree API.

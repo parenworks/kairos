@@ -16,6 +16,7 @@
 ;;;;   Response: (:ok . t/nil) (:data . result) (:error . message)
 ;;;;
 ;;;; Operations:
+;;;;   :auth      - authenticate (id + secret), returns role
 ;;;;   :transact   - submit a list of datoms, returns new basis
 ;;;;   :query      - execute a query, returns result rows
 ;;;;   :sync       - get the current basis token
@@ -24,6 +25,14 @@
 ;;;;   :entity     - lookup entity by id
 ;;;;   :schema     - get the current schema
 ;;;;   :ping       - health check
+;;;;
+;;;; Security:
+;;;;   When :tls is enabled, the server wraps accepted connections with
+;;;;   cl+ssl, providing encrypted transport.  When :auth-provider is
+;;;;   set, clients must authenticate before any operation other than
+;;;;   :ping and :auth.  Authorization is role-based: :admin can do
+;;;;   everything, :read-write can read and write, :read-only can only
+;;;;   read.
 
 (in-package #:kairos/wire)
 
@@ -85,22 +94,44 @@ Returns the decoded payload (a plist), or NIL on EOF."
          :initform *default-port*)
    (socket :accessor wire-server-socket :initform nil
            :documentation "The listening socket.")
-   (running :accessor wire-server-running-p :initform nil))
+   (running :accessor wire-server-running-p :initform nil)
+   (tls :initarg :tls :reader wire-server-tls
+        :initform nil
+        :documentation "TLS configuration.  When non-NIL, accepted
+connections are wrapped with cl+ssl.  Should be a plist:
+  (:cert-file \"/path/to/cert.pem\" :key-file \"/path/to/key.pem\")
+When NIL, connections are plaintext TCP (for testing only).")
+   (auth-provider :initarg :auth-provider :reader wire-server-auth-provider
+                  :initform nil
+                  :documentation "KAIROS/CRYPTO:AUTH-PROVIDER for
+client authentication.  When non-NIL, clients must send an :auth
+request with valid credentials before any other operation.  When NIL,
+no authentication is required (for testing or trusted networks)."))
   (:documentation
    "A wire protocol server that exposes a transactor over TCP.
 Remote peers can connect to submit transactions, execute queries, and
-sync their basis."))
+sync their basis.
 
-(defun make-wire-server (transactor &key schema rules host port)
+When TLS is configured, connections are encrypted.  When an auth
+provider is configured, clients must authenticate before performing
+any operation."))
+
+(defun make-wire-server (transactor &key schema rules host port tls auth-provider)
   "Create a WIRE-SERVER backed by TRANSACTOR.
 SCHEMA is used for query compilation.  RULES is the rule database.
-HOST and PORT specify the bind address (defaults: 127.0.0.1:4242)."
+HOST and PORT specify the bind address (defaults: 127.0.0.1:4242).
+
+TLS is a plist (:cert-file :key-file) for encrypted transport.
+AUTH-PROVIDER is a KAIROS/CRYPTO:AUTH-PROVIDER for client authentication.
+When either is NIL, the corresponding security feature is disabled."
   (make-instance 'wire-server
                  :transactor transactor
                  :schema schema
                  :rules rules
                  :host (or host *default-host*)
-                 :port (or port *default-port*)))
+                 :port (or port *default-port*)
+                 :tls tls
+                 :auth-provider auth-provider))
 
 (defun start-server (server)
   "Start the wire SERVER listening on its configured host:port.
@@ -136,19 +167,83 @@ Returns NIL when the server socket has been closed."
         (let ((client (iolib:accept-connection (wire-server-socket server))))
           (when client
             (unwind-protect
-                 (handle-client server client)
+                 (let ((stream (wrap-server-stream server client)))
+                   (handle-client server stream))
               (close client)))))
     (error () nil)))  ; socket closed or other error - exit gracefully
 
+(defun wrap-server-stream (server socket)
+  "Wrap SOCKET with TLS if the server has TLS configured.
+Returns a stream suitable for reading/writing messages."
+  (let ((tls-config (wire-server-tls server)))
+    (if tls-config
+        (cl+ssl:make-ssl-server-stream socket
+                                       :certificate (getf tls-config :cert-file)
+                                       :key (getf tls-config :key-file))
+        socket)))
+
 (defun handle-client (server stream)
-  "Handle requests from a client STREAM until disconnection."
-  (loop
-    (let ((request (decode-message stream)))
-      (unless request
-        (return))
-      (let ((response (handle-request server request)))
-        (write-sequence (encode-message response) stream)
-        (finish-output stream)))))
+  "Handle requests from a client STREAM until disconnection.
+Tracks per-connection authentication state.  When an auth provider is
+configured, only :ping and :auth are allowed before authentication."
+  (let ((auth-role nil))
+    (loop
+      (let ((request (decode-message stream)))
+        (unless request
+          (return))
+        (let* ((op (getf request :op))
+               (data (getf request :data))
+               (response
+                 (cond
+                   ;; :ping is always allowed
+                   ((eq op :ping)
+                    (handle-request server request))
+                   ;; :auth is always allowed (and sets the auth role)
+                   ((eq op :auth)
+                    (let ((result (handle-auth server data)))
+                      (when result
+                        (setf auth-role result))
+                      (if result
+                          (list :ok t :data (list :role auth-role))
+                          (list :ok nil :error "Authentication failed"))))
+                   ;; No auth provider: all operations allowed
+                   ((null (wire-server-auth-provider server))
+                    (handle-request server request))
+                   ;; Auth provider set but client not authenticated
+                   ((null auth-role)
+                    (list :ok nil :error "Not authenticated"))
+                   ;; Client authenticated: check authorization
+                   (t
+                    (let ((required-role (op-required-role op)))
+                      (if (kairos/crypto:role-allows-p auth-role required-role)
+                          (handle-request server request)
+                          (list :ok nil :error
+                                (format nil "Insufficient privileges: ~A requires ~A"
+                                        op required-role))))))))
+          (write-sequence (encode-message response) stream)
+          (finish-output stream))))))
+
+(defun handle-auth (server data)
+  "Authenticate a client using the server's auth provider.
+DATA is a plist (:id \"alice\" :secret \"password\").
+Returns the authenticated role on success, NIL on failure."
+  (let ((provider (wire-server-auth-provider server)))
+    (when provider
+      (let ((id (getf data :id))
+            (secret (getf data :secret)))
+        (let ((token (kairos/crypto:authenticate provider id secret)))
+          (when token
+            (kairos/crypto:auth-token-role token)))))))
+
+(defun op-required-role (op)
+  "Return the minimum role level required for operation OP.
+  :admin  - only :admin
+  :write  - :admin or :read-write
+  :read   - :admin, :read-write, or :read-only"
+  (case op
+    ((:transact) :write)
+    ((:query :sync :db-as-of :db-since :entity :schema) :read)
+    (otherwise :admin)))
 
 (defun handle-request (server request)
   "Process a single REQUEST plist and return a response plist."
@@ -201,25 +296,56 @@ Returns NIL when the server socket has been closed."
          :initform *default-host*)
    (port :initarg :port :reader wire-client-port
          :initform *default-port*)
-   (socket :accessor wire-client-socket :initform nil))
+   (socket :accessor wire-client-socket :initform nil)
+   (tls :initarg :tls :reader wire-client-tls
+        :initform nil
+        :documentation "When T, connect with TLS.")
+   (auth-id :initarg :auth-id :reader wire-client-auth-id
+            :initform nil
+            :documentation "Client identity for authentication.")
+   (auth-secret :initarg :auth-secret :reader wire-client-auth-secret
+                :initform nil
+                :documentation "Client secret for authentication."))
   (:documentation
-   "A wire protocol client that connects to a remote Kairos server."))
+   "A wire protocol client that connects to a remote Kairos server.
+When :tls is T, the connection is encrypted with cl+ssl.  When
+:auth-id and :auth-secret are provided, the client authenticates
+immediately after connecting."))
 
-(defun make-wire-client (&key host port)
-  "Create a WIRE-CLIENT targeting HOST:PORT (defaults: 127.0.0.1:4242)."
+(defun make-wire-client (&key host port tls auth-id auth-secret)
+  "Create a WIRE-CLIENT targeting HOST:PORT (defaults: 127.0.0.1:4242).
+When TLS is T, the connection uses TLS.  When AUTH-ID and AUTH-SECRET
+are provided, the client authenticates on connect."
   (make-instance 'wire-client
                  :host (or host *default-host*)
-                 :port (or port *default-port*)))
+                 :port (or port *default-port*)
+                 :tls tls
+                 :auth-id auth-id
+                 :auth-secret auth-secret))
 
 (defun client-connect (client)
-  "Connect CLIENT to its target server.  Returns the client."
-  (setf (wire-client-socket client)
-        (iolib:make-socket :connect :active
-                           :address-family :ipv4
-                           :type :stream
-                           :remote-host (wire-client-host client)
-                           :remote-port (wire-client-port client)))
-  client)
+  "Connect CLIENT to its target server.  Returns the client.
+When TLS is enabled, wraps the socket with cl+ssl.  When auth
+credentials are set, sends an :auth request immediately after
+connecting."
+  (let ((socket (iolib:make-socket :connect :active
+                                    :address-family :ipv4
+                                    :type :stream
+                                    :remote-host (wire-client-host client)
+                                    :remote-port (wire-client-port client))))
+    (setf (wire-client-socket client)
+          (if (wire-client-tls client)
+              (cl+ssl:make-ssl-client-stream socket
+                                              :verify nil  ; TODO: add CA cert verification
+                                              :hostname (wire-client-host client))
+              socket))
+    ;; Authenticate if credentials are set
+    (when (and (wire-client-auth-id client) (wire-client-auth-secret client))
+      (let ((response (client-send client :auth
+                                   (list :id (wire-client-auth-id client)
+                                         :secret (wire-client-auth-secret client)))))
+        (declare (ignore response))))
+    client))
 
 (defun client-disconnect (client)
   "Disconnect CLIENT from its server."

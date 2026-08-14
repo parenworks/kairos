@@ -26,6 +26,7 @@ Or via ASDF:
 (defpackage #:kairos/tests/wire
   (:use #:cl #:fiveam
         #:kairos/wire
+        #:kairos/crypto
         #:kairos/datom
         #:kairos/transactor
         #:kairos/schema)
@@ -73,7 +74,10 @@ Or via ASDF:
         #:kairos/storage/segment
         #:kairos/storage/wal
         #:kairos/storage/btree
+        #:kairos/crypto
         #:kairos/datom)
+  (:import-from #:ironclad
+                #:ascii-string-to-byte-array)
   (:documentation "Unit tests for the storage layer."))
 
 (defpackage #:kairos/tests/indexes
@@ -135,6 +139,22 @@ Or via ASDF:
                           #:transact #:db #:db-as-of #:db-since #:db-history
                           #:db-basis #:with-transaction #:q)
   (:documentation "End-to-end integration tests for Kairos."))
+
+(defpackage #:kairos/tests/crypto
+  (:use #:cl #:fiveam #:kairos/crypto)
+  (:import-from #:ironclad
+                #:ascii-string-to-byte-array)
+  (:documentation "Unit tests for the crypto module: encryption,
+authentication, and authorization."))
+
+(defpackage #:kairos/tests/checkpoint
+  (:use #:cl #:fiveam
+        #:kairos/checkpoint
+        #:kairos/datom
+        #:kairos/transactor
+        #:kairos/schema
+        #:kairos/storage/wal)
+  (:documentation "Unit tests for WAL checkpointing and truncation."))
 
 (in-package #:kairos/tests)
 

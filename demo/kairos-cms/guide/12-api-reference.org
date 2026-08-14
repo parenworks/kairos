@@ -272,6 +272,7 @@ Content-addressed block store.
 | =block-store=           | Block store interface                    |
 | =make-file-block-store= | File-backed block store                  |
 | =make-memory-block-store= | In-memory block store                  |
+| =make-encrypted-block-store= | Encrypted wrapper for any block store |
 | =block-store-put=       | Store a block                            |
 | =block-store-get=       | Retrieve a block                         |
 | =block-store-get-verified= | Retrieve and verify a block           |
@@ -338,18 +339,19 @@ Backup and restore.
 
 ** kairos/wire
 
-Wire protocol (TCP server/client). See chapter 09 for full details.
+Wire protocol (TCP server/client) with TLS and authentication. See chapter 09 for full details.
 
 | Symbol                  | Description                              |
 |-------------------------+------------------------------------------|
 | =wire-server=           | Server structure                         |
-| =make-wire-server=      | Create a server                          |
+| =make-wire-server=      | Create a server (with optional TLS + auth) |
 | =start-server=          | Start the accept loop                    |
 | =stop-server=           | Stop the server                          |
 | =wire-server-running-p= | Check if running                         |
+| =wire-server-auth-provider= | Get the server's auth provider      |
 | =accept-and-handle=     | Handle one connection                    |
 | =wire-client=           | Client structure                         |
-| =make-wire-client=      | Create a client                          |
+| =make-wire-client=      | Create a client (with optional TLS + auth) |
 | =client-connect=        | Open connection                          |
 | =client-disconnect=     | Close connection                         |
 | =client-connected-p=    | Check if connected                       |
@@ -361,6 +363,50 @@ Wire protocol (TCP server/client). See chapter 09 for full details.
 | =client-db-since=       | Remote changes since tx                  |
 | =client-sync=           | Sync local peer with server              |
 | =client-ping=           | Health check                             |
+
+** kairos/crypto
+
+Encryption and authentication. See chapter 08 for encryption at rest and chapter 09 for wire protocol security.
+
+| Symbol                       | Description                              |
+|------------------------------+------------------------------------------|
+| =encryption-key=             | Encryption key (AES-256 + HMAC-SHA256)   |
+| =generate-master-secret=     | Generate a random 32-byte master secret  |
+| =derive-keys=                | Derive AES + HMAC keys from a secret     |
+| =make-encryption-key-from-file= | Load encryption key from a file      |
+| =make-encryption-key-from-env=  | Load encryption key from env var     |
+| =encrypt=                    | Encrypt data (AES-256-CTR + HMAC)        |
+| =decrypt=                    | Decrypt and verify data                  |
+| =crypto-error=               | Base crypto error condition              |
+| =decryption-failed=          | Decryption/verification failure          |
+| =auth-provider=              | Authentication provider                  |
+| =make-auth-provider=         | Create an auth provider                  |
+| =add-token=                  | Register a token with role               |
+| =authenticate=               | Verify credentials, return role          |
+| =auth-token-role=            | Get a token's role                       |
+| =role-allows-p=              | Check if role permits an operation       |
+
+** kairos/checkpoint
+
+WAL compaction via checkpointing. See chapter 08 for full details.
+
+| Symbol                          | Description                              |
+|---------------------------------+------------------------------------------|
+| =checkpoint=                    | Loaded checkpoint structure              |
+| =checkpoint-tx-id=              | Get checkpoint's tx-id                   |
+| =checkpoint-datoms=             | Get checkpoint's datoms                  |
+| =checkpoint-schema=             | Get checkpoint's schema                  |
+| =checkpoint-path=               | Derive .ckpt path from WAL path          |
+| =checkpoint-exists-p=           | Check if checkpoint file exists          |
+| =create-checkpoint=             | Serialize basis to .ckpt file            |
+| =load-checkpoint=               | Load checkpoint from file                |
+| =checkpoint-and-truncate=       | Checkpoint + truncate WAL in one call    |
+| =truncate-wal=                  | Remove old WAL records                   |
+| =recover-from-checkpoint=       | Load checkpoint + replay post-checkpoint WAL |
+| =make-transactor-with-checkpoint= | Create transactor with checkpoint recovery |
+| =maybe-rotate-wal=              | Auto-checkpoint when WAL is too large    |
+| =wal-size=                      | Get current WAL file size                |
+| =*default-max-wal-size*=        | Default rotation threshold (64 MB)       |
 
 ** kairos/migration
 
@@ -448,7 +494,9 @@ Query pipeline sub-packages.
 | =kairos/storage/wal=     | Write-ahead log                      |
 | =kairos/compact=         | Compaction and serialization         |
 | =kairos/backup=          | Backup and restore                   |
-| =kairos/wire=            | Wire protocol (TCP server/client)    |
+| =kairos/wire=            | Wire protocol (TCP + TLS + auth)     |
+| =kairos/crypto=          | Encryption and authentication        |
+| =kairos/checkpoint=      | WAL compaction via checkpointing     |
 | =kairos/migration=       | Schema migrations                    |
 | =kairos/blob=            | Binary blob storage                  |
 | =kairos/cache=           | LRU cache                            |
