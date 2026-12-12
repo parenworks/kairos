@@ -156,13 +156,50 @@ This is called automatically before applying migrations."
                       :cardinality kairos/schema:+card-one+
                       :indexed t)))))
 
+(defun migration-candidate (tx)
+  "Keep the published schema and indexes untouched until the entire migration succeeds."
+  (let* ((base (kairos/transactor:transactor-full-db tx))
+         (schema (kairos/schema::copy-schema (kairos/transactor:basis-schema base)))
+         (copy (kairos/transactor:make-basis
+                :schema schema :tx-id (kairos/transactor:basis-tx-id base)
+                :indexes (loop for order in '(:eavt :aevt :avet :vaet)
+                               collect order collect (kairos/transactor:basis-index base order))
+                :stats (kairos/transactor:basis-stats base)
+                :fulltext (kairos/transactor:basis-fulltext base))))
+    (kairos/checkpoint::transactor-from-basis copy nil)))
+
+(defun publish-migration (tx candidate)
+  (let ((wal (kairos/transactor:transactor-wal tx))
+        (schema (kairos/transactor:transactor-schema candidate)))
+    (when wal
+      ;; Migration transactions exist only in the private image. Install a
+      ;; complete checkpoint before allowing any new-schema WAL records.
+      (setf (kairos/schema::sealed-p schema) t
+            (slot-value candidate 'kairos/transactor::wal) wal
+            (kairos/transactor::transactor-write-failure tx) t)
+      (kairos/checkpoint:checkpoint-and-truncate candidate)
+      (setf (kairos/storage/wal::wal-next-id wal) (1+ (kairos/transactor:db-basis candidate))))
+    (setf (slot-value tx 'kairos/transactor::schema) schema
+          (kairos/transactor::transactor-next-entity-id tx)
+          (kairos/transactor::transactor-next-entity-id candidate)
+          (kairos/transactor:transactor-full-db tx) (kairos/transactor:transactor-full-db candidate)
+          (slot-value tx 'kairos/transactor::db) (kairos/transactor:transactor-db candidate)
+          (kairos/transactor::transactor-write-failure tx) nil)))
+
 (defun apply-migration (transactor migration)
-  "Apply MIGRATION to TRANSACTOR if it hasn't been applied already.
-Returns T if the migration was applied, NIL if it was already applied."
-  (ensure-migration-history-attribute transactor)
-  (unless (migration-applied-p transactor (migration-name migration))
-    (funcall (migration-up migration) transactor)
-    t))
+  "Run MIGRATION against a private copy, then publish once. Returns NIL
+for an already applied migration. The callback must use the supplied writer."
+  (bt:with-lock-held ((kairos/transactor::transactor-lock transactor))
+    (when (kairos/transactor::transactor-write-failure transactor)
+      (error "Reopen the database before migrating an uncertain WAL."))
+    (unless (and (kairos/schema:schema-attribute (kairos/transactor:transactor-schema transactor)
+                                               *migration-history-attribute*)
+                 (migration-applied-p transactor (migration-name migration)))
+      (let ((candidate (migration-candidate transactor)))
+        (ensure-migration-history-attribute candidate)
+        (funcall (migration-up migration) candidate)
+        (publish-migration transactor candidate)
+        t))))
 
 (defun apply-migrations (transactor migrations)
   "Apply a list of MIGRATIONS to TRANSACTOR in order.
@@ -195,15 +232,10 @@ actually applied."
 
 ;; ── Helpers ──
 
-(defvar *migrate-entity-counter* 1000000
-  "Counter for generating unique entity IDs for migration metadata.
-Uses high IDs to avoid colliding with user data.")
-
 (defun migrate-entity-id (transactor)
-  "Generate a unique entity ID for migration metadata.
-Uses a high counter to avoid collisions with user data."
+  "Allocate metadata through the database's ordinary tempid allocator."
   (declare (ignore transactor))
-  (incf *migrate-entity-counter*))
+  :migration-entity)
 
 ;;; ── Docstrings for auto-generated accessors ──
 

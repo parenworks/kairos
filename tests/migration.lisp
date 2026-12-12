@@ -32,6 +32,29 @@
     (kairos/transactor:transact tx (list (make-datom 2 :person/name "Bob")))
     tx))
 
+(test durable-rename-and-recovery
+  (uiop:with-temporary-file (:pathname path :type "log")
+    (let* ((checkpoint (kairos/checkpoint:checkpoint-path path))
+           (schema (make-migration-test-schema))
+           (tx (make-transactor :schema schema :wal (kairos/storage/wal:make-wal path)))
+           (rename (make-rename-attribute-migration :rename "Rename" :person/name :person/full-name)))
+      (assert (not (probe-file checkpoint)))
+      (unwind-protect
+           (progn
+             (transact tx (list (make-datom 1 :person/name "Alice")))
+             (let ((old (transactor-full-db tx)))
+               (is-true (apply-migration tx rename))
+               (is-true (schema-attribute (basis-schema old) :person/name))
+               (is-false (schema-attribute (basis-schema old) :person/full-name)))
+             (transact tx (list (make-datom 1 :person/full-name "Ally")))
+             (kairos/storage/wal:wal-close (transactor-wal tx))
+             (setf tx (kairos/checkpoint:make-transactor-with-checkpoint path))
+             (is-false (apply-migration tx rename))
+             (is (= 4 (db-basis tx)))
+             (is (equal "Ally" (getf (view-pull (transactor-db tx) 1) :person/full-name))))
+        (kairos/storage/wal:wal-close (transactor-wal tx))
+        (uiop:delete-file-if-exists checkpoint)))))
+
 (test add-attribute-migration
   "Adding a new attribute via migration."
   (let ((tx (make-migration-test-transactor)))

@@ -297,10 +297,8 @@ retractions) and publishes a BASIS-VIEW that filters to only active
 datoms.  DB-HISTORY exposes the full basis; DB-AS-OF and DB-SINCE
 create filtered views.
 
-In a multi-process deployment, only one transactor holds the lease at
-a time.  ACQUIRE-LEASE and RELEASE-LEASE manage leadership; if the
-lease expires, another transactor can take over and recover from the
-WAL."))
+ACQUIRE-LEASE and RELEASE-LEASE are local bookkeeping. An open WAL
+holds a filesystem writer lock independent of these leases."))
 
 (defun make-transactor (&key wal schema (group-commit t))
   "Create a new TRANSACTOR with the given WAL and SCHEMA.
@@ -310,13 +308,15 @@ transactions to rebuild the in-memory indexes.
 GROUP-COMMIT (default T) batches concurrent submissions so the whole
 batch pays a single WAL fsync; NIL keeps the original per-transaction
 fsync path."
-  (let ((tx (make-instance 'transactor :wal wal
-                                       :schema (or schema (kairos/schema:make-schema))
-                                       :group-commit group-commit)))
+  (let* ((schema (or schema (kairos/schema:make-schema)))
+         (tx (make-instance 'transactor :wal wal
+                            :schema (if wal (kairos/schema::copy-schema schema :sealed t) schema)
+                            :group-commit group-commit)))
     (setf (slot-value tx 'full-db) (make-basis :schema (transactor-schema tx)))
     (setf (slot-value tx 'db) (make-basis-view (transactor-full-db tx)))
     (when wal
-      (replay-wal tx))
+      (handler-case (replay-wal tx)
+        (error (e) (kairos/storage/wal:wal-close wal) (error e))))
     tx))
 
 (defun reserve-entity-ids (transactor datoms)

@@ -37,7 +37,8 @@ but immutable once committed - a committed schema is part of the
 database's history and can be queried as-of any transaction."))
 
 (defclass schema ()
-  ((attributes :initarg :attributes
+  ((sealed :accessor sealed-p :initform nil)
+   (attributes :initarg :attributes
                 :reader schema-attributes
                 :initform (make-hash-table :test 'eq)
                 :documentation "Hash table mapping attribute names to ATTRIBUTE objects."))
@@ -58,6 +59,12 @@ UNREGISTER-ATTRIBUTE removes one."))
   "Return the ATTRIBUTE named NAME in SCHEMA, or NIL if not found."
   (gethash name (schema-attributes schema)))
 
+(defun copy-schema (schema &key sealed)
+  (let ((copy (apply #'make-schema
+                     (loop for a being the hash-values of (schema-attributes schema) collect a))))
+    (setf (sealed-p copy) sealed)
+    copy))
+
 (defun schema-fingerprint (schema)
   "Stable identity for WAL replay, independent of registration order and docs."
   (let ((entries
@@ -73,6 +80,7 @@ UNREGISTER-ATTRIBUTE removes one."))
 If an attribute with the same name already exists it is replaced.
 Also assigns a global fixnum ID to the attribute name for fast B-tree
 key comparison (see kairos/datom:register-attribute-id)."
+  (when (sealed-p schema) (error "Use APPLY-MIGRATION to change a durable schema."))
   (setf (gethash (attribute-name attribute) (schema-attributes schema))
         attribute)
   (kairos/datom:register-attribute-id (attribute-name attribute)))
@@ -80,6 +88,7 @@ key comparison (see kairos/datom:register-attribute-id)."
 (defun unregister-attribute (schema name)
   "Remove the attribute named NAME from SCHEMA.
 Returns T if an attribute was removed, NIL if it was not present."
+  (when (sealed-p schema) (error "Use APPLY-MIGRATION to change a durable schema."))
   (remhash name (schema-attributes schema)))
 
 (defun attribute-p (schema name)
@@ -117,6 +126,8 @@ For :CARD-ONE, VALUE must be a scalar of the correct type."
     (:db.type/bytes    (typep value '(vector (unsigned-byte 8))))
     (t                  nil)))
 
+(declaim (special *type-db*))
+
 (defun coerce-value (attribute value)
   "Attempt to coerce VALUE to ATTRIBUTE's declared type.
 Signals TYPE-MISMATCH (with a COERCE-VALUE restart) if conversion is
@@ -139,7 +150,7 @@ only when the string parses as an integer."
 if conversion is not possible."
   (case type
     (:db.type/string
-     (when (or (integerp value) (floatp value) (symbolp value) (booleanp value))
+     (when (or (integerp value) (floatp value) (symbolp value))
        (princ-to-string value)))
     (:db.type/integer
      (typecase value

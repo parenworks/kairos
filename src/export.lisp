@@ -155,7 +155,7 @@ never blocked on a missing tool.
 Returns PATH and a status: :DUCKDB when the database was built,
 :CSV-ONLY with the printed command otherwise."
   (let* ((tmp (or csv-directory
-                  (pathname-directory-pathname duckdb-path)))
+                  (uiop:pathname-directory-pathname duckdb-path)))
          (datoms-csv (merge-pathnames "kairos-datoms.csv" tmp))
          (entities-csv (merge-pathnames "kairos-entities.csv" tmp))
          (ensure-dir (ensure-directories-exist tmp))

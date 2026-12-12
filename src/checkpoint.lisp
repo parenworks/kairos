@@ -252,6 +252,7 @@ SCHEMA must match the stored replay identity when available."
 (defun recover-locked (wal schema)
   (let* ((ckpt-path (checkpoint-path (kairos/storage/wal:wal-path wal)))
          (ckpt (load-checkpoint ckpt-path :encryption-key (kairos/storage/wal:wal-encryption-key wal)))
+         (schema (and schema (kairos/schema::copy-schema schema :sealed t)))
          (cutoff (if ckpt (checkpoint-tx-id ckpt) 0))
          (base (if ckpt
                    (build-basis-from-datoms (checkpoint-datoms ckpt)
@@ -313,6 +314,7 @@ SCHEMA, if provided, must match the checkpoint's schema."
     (transactor-from-basis basis wal)))
 
 (defun transactor-from-basis (basis wal)
+  (when wal (setf (kairos/schema::sealed-p (kairos/transactor:basis-schema basis)) t))
   (let ((tx (kairos/transactor:make-transactor :schema (kairos/transactor:basis-schema basis))))
     (setf (kairos/transactor:transactor-full-db tx) basis
           (slot-value tx 'kairos/transactor::wal) wal

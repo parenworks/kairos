@@ -144,9 +144,7 @@ queries over both tables. Skipped when the CLI is absent."
              (dir "/tmp/test-export-roundtrip/")
              (path "/tmp/test-export-roundtrip/export.duckdb"))
         (uiop:delete-directory-tree (pathname dir) :if-does-not-exist :ignore :validate (lambda (p) (search "/tmp/test-export" (namestring p))))
-        (export-duckdb
-         (transactor-db tx) path
-         :csv-directory dir)
+        (export-duckdb (transactor-db tx) path)
         ;; Query it back through the CLI.
         (let ((out (uiop:run-program
                     (list "duckdb" (namestring path) "-noheader" "-list" "-c"

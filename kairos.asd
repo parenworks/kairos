@@ -62,7 +62,7 @@
      (:file "wire"         :depends-on ("api" "transactor" "query" "crypto" "metrics"))
      (:file "backup"       :depends-on ("transactor" "storage" "schema" "checkpoint"))
      (:file "checkpoint"   :depends-on ("transactor" "storage" "index" "schema"))
-     (:file "migration"    :depends-on ("transactor" "schema" "datom"))
+     (:file "migration"    :depends-on ("transactor" "schema" "datom" "checkpoint"))
      (:file "export"       :depends-on ("transactor" "datom"))
      (:file "metrics"      :depends-on ("packages"))
      (:file "pool"         :depends-on ("wire"))
