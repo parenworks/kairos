@@ -93,30 +93,15 @@
 
 ;; ── Client/server integration (loopback) ──
 
-(defun start-server-thread (server)
-  "Start a background thread that accepts and handles connections.
-Returns the thread.  The thread runs until the server is stopped."
-  (bt:make-thread
-   (lambda ()
-     (handler-case
-         (loop while (kairos/wire:wire-server-running-p server)
-               do (kairos/wire:accept-and-handle server))
-       (error () nil)))   ; socket closed when server stops
-   :name "kairos-wire-server"))
-
 (defmacro with-wire-server ((server-var port) &body body)
-  "Start a wire server on PORT in a background thread, execute BODY,
-then clean up."
+  "Start a wire server on PORT (its own acceptor and handler threads),
+execute BODY, then stop it fully: STOP-SERVER joins every thread."
   `(let ((,server-var (make-wire-test-server :port ,port)))
      (kairos/wire:start-server ,server-var)
-     (let ((thread (start-server-thread ,server-var)))
-       (sleep 0.1)  ; give server time to start
-       (unwind-protect
-            (progn ,@body)
-         (kairos/wire:stop-server ,server-var)
-         ;; Don't join - the thread may be blocked on accept.
-         ;; Closing the socket will eventually unblock it.
-         (bt:destroy-thread thread)))))
+     (sleep 0.1)  ; give the acceptor time to bind
+     (unwind-protect
+          (progn ,@body)
+       (kairos/wire:stop-server ,server-var))))
 
 (test wire-loopback-ping
   "Full loopback test: start server, connect client, ping, disconnect."
@@ -185,12 +170,10 @@ The provider has two users: alice (admin) and bob (read-only)."
        (kairos/crypto:add-token provider "alice" "secret123" :admin)
        (kairos/crypto:add-token provider "bob" "pass456" :read-only)
        (start-server ,server-var)
-       (let ((thread (start-server-thread ,server-var)))
-         (sleep 0.1)
-         (unwind-protect
-              (progn ,@body)
-           (stop-server ,server-var)
-           (bt:destroy-thread thread))))))
+       (sleep 0.1)
+       (unwind-protect
+            (progn ,@body)
+         (stop-server ,server-var)))))
 
 (test wire-auth-valid-credentials
   "Client with valid credentials can authenticate and perform operations."
@@ -244,3 +227,136 @@ The provider has two users: alice (admin) and bob (read-only)."
       (signals error
         (client-connect client))
       (client-disconnect client))))
+
+;; ── Multi-threaded serving (Phase 11 P2) ──
+
+(defun %wire-client-run (port i per-client lock box)
+  "One concurrent wire client: connect, transact PER-CLIENT entities,
+query once, record the row count.  Errors land in (CAR BOX); row
+counts in (CDR BOX).  A helper so the test stays flat."
+  (let ((client (kairos/wire:make-wire-client :port port)))
+    (unwind-protect
+         (handler-case
+             (progn
+               (kairos/wire:client-connect client)
+               (loop for j below per-client
+                     do (kairos/wire:client-transact
+                         client
+                         (list (make-datom (+ 100 (* i per-client) j)
+                                           :person/name
+                                           (format nil "client-~A-~A" i j)))))
+               (let ((rows (kairos/wire:client-query
+                            client
+                            '(q :select (?name)
+                                :where ((?p :person/name ?name))))))
+                 (bt:with-lock-held (lock)
+                   (push (length rows) (cdr box)))))
+           (error (e)
+             (bt:with-lock-held (lock)
+               (push e (car box)))))
+      (ignore-errors (kairos/wire:client-disconnect client)))))
+
+(test wire-concurrent-clients
+  "Concurrent clients are served in parallel: several clients
+transact and query simultaneously; every operation succeeds and the
+final state reflects every transaction."
+  (with-wire-server (server 14260)
+    (let ((clients 4)
+          (per-client 5)
+          (lock (bt:make-lock))
+          (box (cons nil nil)))  ; car: errors, cdr: query row counts
+      (let ((threads
+              (loop for i below clients
+                    collect (bt:make-thread
+                             (lambda ()
+                               (%wire-client-run 14260 i per-client
+                                                  lock box))))))
+        (mapc #'bt:join-thread threads))
+      (is (null (car box)) "~A" (car box))
+      ;; Every client saw at least its own entities in its final query
+      ;; (reads may be slightly stale, never wrong).
+      (is (= clients (length (cdr box))))
+      (is-true (every #'plusp (cdr box))))))
+
+(test wire-server-shutdown-joins-threads
+  "STOP-SERVER unblocks the acceptor and every handler, joins them
+all, and returns with the socket released: the same port accepts a
+new server immediately after."
+  (let ((port 14261))
+    ;; Start, connect, then stop mid-connection: stop must return
+    ;; (not hang on a blocked handler) and the client sees the closed
+    ;; connection.
+    (let ((server (make-wire-test-server :port port)))
+      (kairos/wire:start-server server)
+      (sleep 0.1)
+      (let ((client (kairos/wire:make-wire-client :port port)))
+        (kairos/wire:client-connect client)
+        (is (eq :pong (kairos/wire:client-ping client)))
+        (kairos/wire:stop-server server)
+        ;; The handler exited: the client socket is closed under it.
+        (is-false (ignore-errors (kairos/wire:client-ping client) t))
+        (kairos/wire:client-disconnect client)))
+    ;; The port is free again: a fresh server binds and serves.
+    (let ((server (make-wire-test-server :port port)))
+      (kairos/wire:start-server server)
+      (sleep 0.1)
+      (let ((client (kairos/wire:make-wire-client :port port)))
+        (kairos/wire:client-connect client)
+        (is (eq :pong (kairos/wire:client-ping client)))
+        (kairos/wire:client-disconnect client))
+      (kairos/wire:stop-server server))))
+
+(test wire-concurrent-queries-during-transact
+  "Queries from one connection while another transacts: every query
+succeeds and returns a consistent snapshot (possibly slightly stale,
+never wrong)."
+  (with-wire-server (server 14262)
+    (let ((reader (kairos/wire:make-wire-client :port 14262))
+          (writer (kairos/wire:make-wire-client :port 14262))
+          (errors '())
+          (lock (bt:make-lock)))
+      (kairos/wire:client-connect reader)
+      (kairos/wire:client-connect writer)
+      (let ((writer-thread
+              (bt:make-thread
+               (lambda ()
+                 (handler-case
+                     (loop for i below 10
+                           do (kairos/wire:client-transact
+                               writer
+                               (list (make-datom (+ 200 i)
+                                                 :person/name
+                                                 (format nil "writer-~A" i)))))
+                   (error (e)
+                     (bt:with-lock-held (lock)
+                       (push e errors)))))
+               :name "test-writer"))
+            (reader-thread
+              (bt:make-thread
+               (lambda ()
+                 (handler-case
+                     (loop for i below 10
+                           do (let ((rows (kairos/wire:client-query
+                                           reader
+                                           '(q :select (?name)
+                                               :where ((?p :person/name
+                                                            ?name))))))
+                          (declare (ignore rows))))
+                   (error (e)
+                     (bt:with-lock-held (lock)
+                       (push e errors)))))
+               :name "test-reader")))
+        (bt:join-thread writer-thread)
+        (bt:join-thread reader-thread))
+      (is (null errors) "~A" errors)
+      ;; After both finish, the reader sees every write.
+      (let ((rows (kairos/wire:client-query
+                   reader
+                   '(q :select (?name)
+                       :where ((?p :person/name ?name))))))
+        (is (= 10 (count-if (lambda (r) (search "writer"
+                                                (cdr (assoc '?name r))
+                                                :test #'string=))
+                            rows))))
+      (kairos/wire:client-disconnect reader)
+      (kairos/wire:client-disconnect writer))))

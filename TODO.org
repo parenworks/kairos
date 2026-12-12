@@ -396,12 +396,38 @@ model.  Smallest change, biggest write-path win; do first.
 
 **Phase 11 P1 results: 746 checks, 0 fail.**
 
-** P2: multi-threaded read serving (was Phase 10 P3)
+** P2: multi-threaded read serving (was Phase 10 P3) [DONE]
 
 Thread-per-connection (or a pool) on the wire server; concurrent
 query execution across cores.  Immutable segments make reads
 lock-free.  Unlocks: OLTP read scaling AND parallel analytics scans
 (one investment, two gaps).
+
+- [X] START-SERVER spawns a dedicated acceptor thread; each accepted
+      connection runs on its own handler thread (TLS handshakes and
+      queries no longer serialize behind one connection)
+- [X] Reads are lock-free: queries read the published basis view, an
+      immutable snapshot; a query may see a slightly older basis,
+      never a torn one (the same model as the peer cache)
+- [X] STOP-SERVER never touches client sockets: iolib blocking reads
+      hardcode an infinite wait and cannot be interrupted from
+      another thread (verified with standalone probes: peer close
+      reads EOF cleanly; cross-thread shutdown and close both hang
+      the reader, and close can hang it FOREVER when the OS reuses
+      the fd under the sleeping poll). Handlers exit themselves at
+      the running check on their next request or on EOF; stop drains
+      with a bounded wait and abandons what remains (doomed,
+      harmless). The acceptor exits through a poke connection plus
+      the loop condition, and the listener port is released
+      synchronously.
+- [X] ACCEPT-AND-HANDLE kept for single-connection manual use; the
+      test harness macros no longer spawn or destroy threads
+- [X] Tests: 4 concurrent clients transacting and querying through
+      one server, shutdown joining under a mid-connection stop and
+      accepting a restart on the same port, and queries racing
+      transactions from separate connections
+
+**Phase 11 P2 results: 754 checks, 0 fail.**
 
 ** P3: segment statistics + planner cost model
 

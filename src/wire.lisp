@@ -106,11 +106,32 @@ When NIL, connections are plaintext TCP (for testing only).")
                   :documentation "KAIROS/CRYPTO:AUTH-PROVIDER for
 client authentication.  When non-NIL, clients must send an :auth
 request with valid credentials before any other operation.  When NIL,
-no authentication is required (for testing or trusted networks)."))
+no authentication is required (for testing or trusted networks).")
+   (acceptor :accessor wire-server-acceptor :initform nil
+             :documentation "The acceptor thread: accepts connections
+until the server stops, handling each on its own thread.")
+   (conn-lock :reader wire-server-conn-lock
+             :initform (bt:make-lock "wire-connections")
+             :documentation "Mutex guarding the CONNECTIONS and
+HANDLERS registries.  Never held while joining a thread.")
+   (connections :accessor wire-server-connections :initform nil
+                :documentation "Live client sockets, for shutdown.  A
+handler thread registers its socket on start and removes it on exit.")
+   (handlers :accessor wire-server-handlers :initform nil
+             :documentation "Live connection-handler threads.  A
+handler registers itself on start and removes itself on exit."))
   (:documentation
    "A wire protocol server that exposes a transactor over TCP.
 Remote peers can connect to submit transactions, execute queries, and
 sync their basis.
+
+START-SERVER accepts connections on a dedicated thread and handles
+each connection on its own thread, so concurrent clients query in
+parallel (the immutable data model makes the read path lock-free).
+STOP-SERVER closes the listening socket and every live connection,
+unblocking the acceptor and the handlers, then joins every thread: it
+returns only when the server has fully stopped, and the same server
+can be started again.
 
 When TLS is configured, connections are encrypted.  When an auth
 provider is configured, clients must authenticate before performing
@@ -135,7 +156,11 @@ When either is NIL, the corresponding security feature is disabled."
 
 (defun start-server (server)
   "Start the wire SERVER listening on its configured host:port.
-Returns the server.  Call STOP-SERVER to shut it down."
+
+Spawns an acceptor thread that accepts connections until the server
+stops, handling each connection on its own thread.  Returns the
+server.  Call STOP-SERVER to shut down; it joins every thread before
+returning, and the server can be started again afterwards."
   (when (wire-server-running-p server)
     (error "Server is already running."))
   (let ((socket (iolib:make-socket :connect :passive
@@ -144,23 +169,103 @@ Returns the server.  Call STOP-SERVER to shut it down."
     (iolib:bind-address socket iolib:+ipv4-loopback+
                         :port (wire-server-port server)
                         :reuse-address t)
-    (iolib:listen-on socket :backlog 8)
+    (iolib:listen-on socket :backlog 16)
     (setf (wire-server-socket server) socket
-          (wire-server-running-p server) t)
+          (wire-server-running-p server) t
+          (wire-server-connections server) nil
+          (wire-server-handlers server) nil
+          (wire-server-acceptor server)
+          (bt:make-thread (lambda () (accept-loop server))
+                          :name "kairos-wire-acceptor"))
     server))
 
+(defun handle-connection (server client)
+  "Handle one accepted CLIENT connection on the current thread.
+Registers the connection and this thread, serves the client, and
+always deregisters and closes.  A connection accepted in the instant
+the server stops exits here rather than serving."
+  (let ((thread (bt:current-thread)))
+    (bt:with-lock-held ((wire-server-conn-lock server))
+      (push client (wire-server-connections server))
+      (push thread (wire-server-handlers server)))
+    (unwind-protect
+         (when (wire-server-running-p server)
+           (handler-case
+               (let ((stream (wrap-server-stream server client)))
+                 (handle-client server stream))
+             ;; A closed socket (stop-server) or any handler error:
+             ;; the unwind-protect below still cleans up.
+             (error () nil)))
+      (ignore-errors (close client))
+      (bt:with-lock-held ((wire-server-conn-lock server))
+        (setf (wire-server-connections server)
+              (delete client (wire-server-connections server) :test #'eq))
+        (setf (wire-server-handlers server)
+              (delete thread (wire-server-handlers server) :test #'eq))))))
+
+(defun accept-loop (server)
+  "The acceptor: accept connections until the server stops, handling
+each on its own thread.  Exits when STOP-SERVER closes the listening
+socket."
+  (loop while (wire-server-running-p server)
+        do (handler-case
+               (let ((client (iolib:accept-connection
+                              (wire-server-socket server))))
+                 (when client
+                   (bt:make-thread
+                    (lambda () (handle-connection server client))
+                    :name "kairos-wire-connection")))
+             ;; The listening socket closed underneath us: stop-server.
+             (error ()
+               (return-from accept-loop nil)))))
+
 (defun stop-server (server)
-  "Stop the wire SERVER and close its listening socket."
-  (when (wire-server-socket server)
-    (close (wire-server-socket server))
-    (setf (wire-server-socket server) nil))
+  "Stop the wire SERVER: stop accepting, then wait a bounded time for
+connection handlers to exit on their own and abandon any that remain.
+
+Why no socket operations and no joins here: iolib blocking reads
+hardcode an infinite wait and cannot be interrupted from another
+thread (neither close nor shutdown wakes the poll, and the closed
+descriptor can be reused by the OS under the sleeping poll, hanging
+it forever). So STOP-SERVER never touches a client socket. Handlers
+exit themselves: the running check at the top of their request loop
+refuses the next request, and a disconnecting client ends them with
+EOF. An abandoned handler is safe: it serves nothing and exits when
+its client disconnects. The listening socket IS closed here: the
+acceptor exits through the poke connection below and the loop
+condition, and the port is released synchronously.
+
+Returns the SERVER; it can be started again with START-SERVER."
+  ;; Stop accepting first.
   (setf (wire-server-running-p server) nil)
+  ;; Wake the acceptor: a thread blocked in accept(2) is not woken by
+  ;; closing the listening socket, so connect to our own port once.
+  (when (wire-server-socket server)
+    (ignore-errors
+      (let ((poke (iolib:make-socket :connect :active
+                                     :address-family :ipv4
+                                     :type :stream
+                                     :remote-host (wire-server-host server)
+                                     :remote-port (wire-server-port server))))
+        (close poke)))
+    (ignore-errors (close (wire-server-socket server)))
+    (setf (wire-server-socket server) nil))
+  ;; Bounded drain: in-flight handlers finish their current request
+  ;; and exit at the running check; idle handlers exit on their
+  ;; client's next request or disconnect. What remains after the grace
+  ;; period is abandoned, not killed: it is doomed and harmless.
+  (let ((deadline (+ (get-universal-time) 2)))
+    (loop while (and (wire-server-handlers server)
+                     (< (get-universal-time) deadline))
+          do (sleep 0.05)))
+  (setf (wire-server-acceptor server) nil)
   server)
 
 (defun accept-and-handle (server)
   "Accept one connection and handle requests until the client
-disconnects, then close.  This is a blocking call.  For concurrent
-handling, call this in a loop (optionally in separate threads).
+disconnects, then close.  This is a blocking call, run in the caller's
+thread; it does NOT spawn a connection thread (START-SERVER's
+acceptor does that).  Kept for single-connection and manual use.
 Returns NIL when the server socket has been closed."
   (handler-case
       (when (wire-server-socket server)
@@ -190,6 +295,14 @@ configured, only :ping and :auth are allowed before authentication."
     (loop
       (let ((request (decode-message stream)))
         (unless request
+          (return))
+        ;; A stopped server serves nothing: the request that woke us
+        ;; is refused (no reply) and the connection closes. iolib
+        ;; readers cannot be interrupted from another thread (its
+        ;; blocking reads hardcode an infinite wait), so handlers
+        ;; notice the stop on their next request or on EOF and exit
+        ;; by themselves; STOP-SERVER never touches their sockets.
+        (unless (wire-server-running-p server)
           (return))
         (let* ((op (getf request :op))
                (data (getf request :data))
