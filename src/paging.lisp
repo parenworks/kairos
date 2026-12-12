@@ -1,20 +1,8 @@
 ;;;; src/paging.lisp
 ;;;; SPDX-License-Identifier: AGPL-3.0-or-later
 ;;;;
-;;;; Paged segments: demand-loaded index trees. BASIS-EVICT
-;;;; serializes a basis's four index B-trees into the content-addressed
-;;;; block store and replaces them with LAZY-BTREE proxies; the first
-;;;; access after eviction materializes the tree through the block
-;;;; store. The buffer-pool idea from Database Internals (Petrov,
-;;;; ch. 3-4), adapted: the store is the pool, block-ids are page
-;;;; numbers, and eviction is explicit (the transactor is the only
-;;;; writer, so no dirty-page writeback is needed: trees are
-;;;; immutable).
-;;;;
-;;;; What this buys: a database larger than the heap. The hot
-;;;; transactor keeps the current basis; everything else (old bases
-;;;; kept for time travel, peers with their own views) can be
-;;;; evicted, and reads pay only for the trees they touch.
+;;;; Snapshot paging inspired by Database Internals (Petrov). Roots
+;;;; are loaded once. Descendants go through a shared, bounded LRU.
 
 (in-package #:kairos/paging)
 
@@ -24,6 +12,7 @@
   "One NODE as conspack-encodable data: leaves carry their datoms
 encoded (the sort keys are re-derived on load, halving the payload);
 internal nodes carry separator keys and encoded children."
+  (setf node (kairos/storage/btree:resolve-node node))
   (if (kairos/storage/btree:btree-node-leaf-p node)
       (list :leaf
             (map 'vector
@@ -70,13 +59,65 @@ internal nodes carry separator keys and encoded children."
                    :root (and root-form
                               (deserialize-node root-form key-order)))))
 
-;; ── The lazy proxy ──
+(defstruct page-ref id store cache order)
+
+(defun store-page (node order store)
+  "Store children before the parent. Unchanged references in the same
+store already have durable addresses, so only modified paths need encoding."
+  (when (typep node 'page-ref)
+    (when (eq store (page-ref-store node))
+      (return-from store-page (page-ref-id node)))
+    (setf node (kairos/storage/btree:resolve-node node)))
+  (let ((form
+          (cond ((null node) nil)
+                ((kairos/storage/btree:node-leaf-p node) (serialize-node node))
+                (t (list :branch (kairos/storage/btree:node-keys node)
+                         (map 'vector
+                              (lambda (child)
+                                (kairos/storage/block:block-id-hash
+                                 (store-page child order store)))
+                              (kairos/storage/btree:node-children node)))))))
+    (kairos/storage/block:block-store-put
+     store (conspack:encode (list :kairos-page 1 order form)))))
+
+(defun read-page (id store cache order)
+  (let* ((bytes (or (kairos/storage/block:block-store-get-verified store id)
+                    (error "Missing snapshot page ~A" (kairos/storage/block:block-id-string id))))
+         (record (conspack:decode bytes)))
+    ;; MAKE-LAZY-BTREE also accepts the original standalone tree format.
+    (when (eq (first record) order)
+      (return-from read-page (and (second record) (deserialize-node (second record) order))))
+    (destructuring-bind (magic version stored-order form) record
+      (unless (and (eq magic :kairos-page) (eql version 1) (eq order stored-order))
+        (error "Invalid page format or index order for ~S." order))
+      (cond ((null form) nil)
+            ((eq (first form) :leaf) (deserialize-node form order))
+            ((and (eq (first form) :branch)
+                  (= (1+ (length (second form))) (length (third form))))
+             (kairos/storage/btree:make-internal-node
+              (coerce (second form) 'simple-vector)
+              (map 'vector (lambda (digest)
+                             (make-page-ref :id (kairos/storage/block:make-block-id% digest)
+                                            :store store :cache cache :order order))
+                   (third form))))
+            (t (error "Malformed snapshot page."))))))
+
+(defmethod kairos/storage/btree:load-node ((ref page-ref))
+  (let ((cache (page-ref-cache ref)))
+    (or (kairos/cache:cache-get cache ref)
+        (let ((node (or (read-page (page-ref-id ref) (page-ref-store ref)
+                                   cache (page-ref-order ref))
+                        (error "Empty child page."))))
+          (kairos/cache:cache-put cache ref node)
+          node))))
 
 (defclass lazy-btree (kairos/storage/btree:btree)
   ((block-id :initarg :block-id :reader lazy-btree-block-id
-     :documentation "The content-addressed id of the serialized tree.")
+     :documentation "The content-addressed id of the root page.")
    (store :initarg :store :reader lazy-btree-store
      :documentation "The block store the tree loads from.")
+   (lock :reader root-lock :initform (bt:make-lock "snapshot-root"))
+   (cache :reader page-cache :initarg :cache)
    (loaded-p :accessor lazy-btree-loaded-p :initform nil
      :documentation "Whether the root has been materialized from the
 store (an empty tree stays loaded once read: there is nothing
@@ -90,23 +131,19 @@ in-memory trees, so a lazy tree is read-mostly: the evicted basis it
 came from stays cold until something reads it."))
 
 (defmethod kairos/storage/btree:btree-root :around ((tree lazy-btree))
-  (when (and (null (slot-value tree 'kairos/storage/btree::root))
-             (lazy-btree-block-id tree))
-    ;; Materialize: fetch the block, rebuild the nodes, cache the
-    ;; root. The block store is the buffer pool; this is the miss.
-    (setf (slot-value tree 'kairos/storage/btree::root)
-          (kairos/storage/btree:btree-root
-            (deserialize-btree
-              (kairos/storage/block:block-store-get
-                (lazy-btree-store tree)
-                (lazy-btree-block-id tree)))))
-    (setf (lazy-btree-loaded-p tree) t))
+  (bt:with-lock-held ((root-lock tree))
+    (unless (lazy-btree-loaded-p tree)
+      (setf (kairos/storage/btree:btree-root tree)
+            (read-page (lazy-btree-block-id tree) (lazy-btree-store tree)
+                       (page-cache tree) (kairos/storage/btree:btree-key-order tree))
+            (lazy-btree-loaded-p tree) t)))
   (call-next-method))
 
-(defun make-lazy-btree (block-id store &key (key-order :eavt))
+(defun make-lazy-btree (block-id store &key (key-order :eavt) (cache (kairos/cache:make-cache)))
   "An unmaterialized BTREE proxy for BLOCK-ID in STORE."
   (make-instance 'lazy-btree
                  :root nil
+                 :cache cache
                  :key-order key-order
                  :block-id block-id
                  :store store))
@@ -130,28 +167,22 @@ TREE slot is package-qualified per index class)."
     (:avet (kairos/index/avet:avet-tree index))
     (:vaet (kairos/index/vaet:vaet-tree index))))
 
-(defun basis-evict (basis store)
-  "Return a new BASIS whose four index trees are serialized into
-STORE and replaced with lazy proxies: the basis's memory footprint
-drops to the proxies, and the first query through it reloads only
-what it touches. The transactor's CURRENT basis should not be
-evicted (writes need the hot tree); evict old bases kept for time
-travel, or a peer's snapshot. BASIS-EVICT itself is not free: it
-walks every node once to serialize."
-  (let ((new-indexes
+(defun basis-evict (basis store &key (cache-capacity 1024))
+  "Return a cold snapshot with four lazy roots and at most CACHE-CAPACITY
+cached child pages. Metadata and full-text candidates remain resident."
+  (check-type cache-capacity (integer 1 *))
+  (let* ((cache (kairos/cache:make-cache :capacity cache-capacity))
+         (new-indexes
           (loop for (keyword . class) in *index-classes*
                 for index = (kairos/transactor:basis-index basis keyword)
                 for tree = (index-tree index keyword)
+                for id = (if (and (typep tree 'lazy-btree)
+                                  (eq store (lazy-btree-store tree)))
+                             (lazy-btree-block-id tree)
+                             (store-page (kairos/storage/btree:btree-root tree) keyword store))
                 collect keyword
-                collect (if (typep tree 'lazy-btree)
-                            index ; already cold
-                            (let* ((octets (serialize-btree tree))
-                                   (id (kairos/storage/block:block-store-put
-                                        store octets)))
-                              (make-instance class
-                                             :tree (make-lazy-btree
-                                                    id store
-                                                    :key-order keyword)))))))
+                collect (make-instance class :tree (make-lazy-btree
+                                                   id store :key-order keyword :cache cache)))))
     (kairos/transactor:make-basis
       :tx-id (kairos/transactor:basis-tx-id basis)
       :indexes new-indexes
@@ -160,8 +191,7 @@ walks every node once to serialize."
       :fulltext (kairos/transactor:basis-fulltext basis))))
 
 (defun basis-loaded-p (basis)
-  "Whether every index tree of BASIS is materialized in memory: no
-unloaded lazy proxies remain."
+  "Whether every index root of BASIS has been loaded, independent of the LRU."
   (loop for (keyword . class) in *index-classes*
         for tree = (index-tree
                     (kairos/transactor:basis-index basis keyword)

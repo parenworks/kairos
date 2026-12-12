@@ -285,11 +285,7 @@ timestamps."))
            #:basis-evict
            #:basis-loaded-p)
   (:documentation
-   "Paged segments: demand-loaded index trees. BASIS-EVICT serializes
-a basis's four index B-trees into the content-addressed block store
-and replaces them with LAZY-BTREE proxies that materialize on first
-access; a database larger than the heap becomes possible, paying
-only for the trees actually read."))
+   "Immutable snapshot pages with lazy roots and a bounded child-page cache."))
 
 (defpackage #:kairos/excision
   (:use #:cl)
@@ -569,6 +565,8 @@ system to flush pending writes to disk."))
            #:btree-key-order
            #:btree-empty-p
            #:btree-node
+           #:resolve-node
+           #:load-node
            #:node-keys
            #:btree-node-leaf-p
            #:make-leaf-node

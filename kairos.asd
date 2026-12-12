@@ -65,7 +65,7 @@
      (:file "export"       :depends-on ("transactor" "datom"))
      (:file "metrics"      :depends-on ("packages"))
      (:file "pool"         :depends-on ("packages"))
-     (:file "paging"       :depends-on ("transactor" "storage" "datom"))
+     (:file "paging"       :depends-on ("transactor" "storage" "datom" "cache"))
      (:file "excision"     :depends-on ("transactor" "checkpoint"))
      (:file "blob"         :depends-on ("storage" "transactor" "peer" "schema"))))))
 

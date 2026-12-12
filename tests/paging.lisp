@@ -104,6 +104,56 @@ write path materializes the lazy trees it touches."
       (is (= 1 (length (kairos/transactor:view-search-eavt
                         view 3 :person/name)))))))
 
+(defclass counting-store (kairos/storage/block:memory-block-store)
+  ((reads :accessor store-reads :initform 0)))
+
+(defmethod kairos/storage/block:block-store-get :before ((store counting-store) id)
+  (declare (ignore id))
+  (incf (store-reads store)))
+
+(test paging-loads-only-the-search-path
+  (let* ((tx (make-p7-db :people 150))
+         (hot (transactor-full-db tx))
+         (store (make-instance 'counting-store))
+         (cold (basis-evict hot store :cache-capacity 2))
+         (view (make-basis-view cold))
+         (count (length (kairos/storage/block:block-store-list store))))
+    (is (> count 4))
+    (is (= 0 (store-reads store)))
+    (is (= 2 (length (view-lookup-entity view 5))))
+    (is (= 2 (store-reads store)))
+    (view-lookup-entity view 5)
+    (is (= 2 (store-reads store)))
+    (view-lookup-entity view 75)
+    (view-lookup-entity view 145)
+    (let ((before (store-reads store)))
+      (view-lookup-entity view 5)
+      (is (> (store-reads store) before)))
+    (is (equal (all-people (transactor-db tx)) (all-people view)))
+    (let* ((again (basis-evict cold store))
+           (tree (kairos/paging::index-tree (basis-index again :eavt) :eavt)))
+      (is (not (kairos/paging::lazy-btree-loaded-p tree)))
+      (is (= count (length (kairos/storage/block:block-store-list store))))
+      (is (= 2 (length (view-lookup-entity (make-basis-view again) 5)))))
+    (let* ((next (apply-transaction cold (list (make-datom 5 :person/name "new")) 151))
+           (again (basis-evict next store)))
+      (is (equal "new" (getf (view-pull (make-basis-view again) 5) :person/name)))
+      (is (equal "person-5" (getf (view-pull view 5) :person/name))))))
+
+(test corrupt-page-does-not-poison-a-snapshot
+  (let* ((store (make-instance 'counting-store))
+         (cold (basis-evict (transactor-full-db (make-p7-db :people 3)) store))
+         (view (make-basis-view cold))
+         (tree (kairos/paging::index-tree (basis-index cold :eavt) :eavt))
+         (id (lazy-btree-block-id tree))
+         (bytes (kairos/storage/block:block-store-get store id)))
+    (kairos/storage/block:block-store-delete store id)
+    (signals error (view-lookup-entity view 1))
+    (kairos/storage/block:block-store-put-with-id store id (subseq bytes 1))
+    (signals kairos/storage/block:block-corruption (view-lookup-entity view 1))
+    (kairos/storage/block:block-store-put store bytes)
+    (is (= 2 (length (view-lookup-entity view 1))))))
+
 (test double-evict-is-idempotent
   "Evicting an already-cold basis is a no-op (the proxies pass
 through)."

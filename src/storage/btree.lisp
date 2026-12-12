@@ -57,6 +57,13 @@ Keys and children are stored as simple vectors for fast AREF access."
   "Return T if NODE is a leaf node (has no children)."
   (btree-node-leaf-p node))
 
+(defgeneric load-node (reference)
+  (:documentation "Read one nonresident child without materializing its siblings."))
+
+(declaim (inline resolve-node))
+(defun resolve-node (child)
+  (if (btree-node-p child) child (load-node child)))
+
 (defclass btree ()
   ((root       :initarg :root :accessor btree-root
                :documentation "Root node of the tree.")
@@ -168,7 +175,7 @@ If the node splits, SPLIT-KEY and SPLIT-CHILD are non-NIL."
          (children (btree-node-children node))
          (pos (find-child-position keys key)))
     (multiple-value-bind (new-child split-key split-right)
-        (node-insert-rec (aref children pos) key value)
+        (node-insert-rec (resolve-node (aref children pos)) key value)
       (if split-right
           ;; Child split: insert separator key and new child
           (let ((new-keys (insert-at keys split-key pos))
@@ -237,7 +244,7 @@ with a separator goes to the right child."
   (if (btree-node-leaf-p node)
       (leaf-lookup node key)
       (let ((pos (find-child-position (btree-node-keys node) key)))
-        (node-lookup (aref (btree-node-children node) pos) key))))
+        (node-lookup (resolve-node (aref (btree-node-children node) pos)) key))))
 
 (defun leaf-lookup (node key)
   "Look up KEY in a leaf NODE."
@@ -298,7 +305,7 @@ contain keys in the requested range."
           (setf end-child (min n-children (1+ (find-child-position keys max))))
           ;; Iterate only the relevant children.
           (loop for i from start-child below end-child do
-            (setf results (nconc (nreverse (node-range (aref children i) min max))
+            (setf results (nconc (nreverse (node-range (resolve-node (aref children i)) min max))
                                  results))))
         (nreverse results))))
 
@@ -357,10 +364,11 @@ compaction."
       (let* ((keys (btree-node-keys node))
              (children (btree-node-children node))
              (pos (find-child-position keys key)))
-        (let ((new-child (node-delete (aref children pos) key)))
+        (let ((new-child (node-delete (resolve-node (aref children pos)) key)))
           (if (null new-child)
               ;; Child became empty: remove it and its separator
-              (let ((new-keys (remove-at keys (1- pos)))
+              (let ((new-keys (if (zerop (length keys)) keys
+                                  (remove-at keys (max 0 (1- pos)))))
                     (new-children (remove-at children pos)))
                 (if (zerop (length new-children))
                     nil
