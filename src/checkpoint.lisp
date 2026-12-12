@@ -183,6 +183,14 @@ Returns NIL for an absent checkpoint. Invalid or truncated files signal an error
   "Truncate WAL records with tx-id <= CHECKPOINT-TX-ID.
 Rewrites the WAL file keeping only records with tx-id > CHECKPOINT-TX-ID.
 The caller must serialize this operation with writes."
+  (let ((saved (load-checkpoint (checkpoint-path (kairos/storage/wal:wal-path wal))
+                                :encryption-key (kairos/storage/wal:wal-encryption-key wal))))
+    (unless (and saved (<= (kairos/storage/wal::wal-checkpoint-floor wal)
+                           checkpoint-tx-id (checkpoint-tx-id saved)))
+      (error "No durable checkpoint covers the requested WAL prefix.")))
+  (rotate-locked-wal wal checkpoint-tx-id))
+
+(defun rotate-locked-wal (wal checkpoint-tx-id)
   (unless (kairos/storage/wal::wal-owner wal) (error "Rotation needs an open WAL."))
   (when (kairos/storage/wal:wal-incomplete-p wal)
     (error "Refusing to rotate a WAL with a partial record."))
@@ -199,10 +207,13 @@ The caller must serialize this operation with writes."
           (close (kairos/storage/wal::wal-stream wal))
           (setf (kairos/storage/wal::wal-stream wal) nil)
           (with-durable-replacement (out path)
+            (kairos/storage/wal::write-rotation-header
+             out checkpoint-tx-id (kairos/storage/wal:wal-encryption-key wal))
             (dolist (record kept)
               (kairos/storage/wal::write-frame out record (kairos/storage/wal:wal-encryption-key wal))))
           (kairos/storage/wal::reopen-stream wal)
-          (setf (kairos/storage/wal::wal-next-id wal) original-next-id)
+          (setf (kairos/storage/wal::wal-next-id wal) (max original-next-id (1+ checkpoint-tx-id))
+                (kairos/storage/wal::wal-checkpoint-floor wal) checkpoint-tx-id)
           (values (length kept) (length all-records)))))))
 
 ;; ── Checkpoint + truncate ──
@@ -222,7 +233,7 @@ Returns (VALUES checkpoint-tx-id records-kept records-removed)."
                                         (probe-file (checkpoint-path (kairos/storage/wal:wal-path wal))))))
               (write-current-checkpoint transactor nil))
             (multiple-value-bind (kept total)
-                (truncate-wal wal tx-id)
+                (rotate-locked-wal wal tx-id)
               (values tx-id kept (- total kept))))
           (values tx-id 0 0)))))
 
@@ -259,6 +270,8 @@ SCHEMA must match the stored replay identity when available."
                                             (or schema (checkpoint-schema ckpt)) cutoff)
                    (kairos/transactor:make-basis :schema schema)))
          (identity (kairos/schema:schema-fingerprint (kairos/transactor:basis-schema base))))
+    (when (< cutoff (kairos/storage/wal::wal-checkpoint-floor wal))
+      (error "Missing or stale checkpoint for rotated WAL."))
     (when (and ckpt schema
                (not (equalp identity (kairos/schema:schema-fingerprint (checkpoint-schema ckpt)))))
       (error "Supplied schema differs from the checkpoint."))

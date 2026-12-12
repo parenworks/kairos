@@ -9,6 +9,7 @@
   ((path     :initarg :path :reader wal-path
              :documentation "Filesystem path of the WAL file.")
    (owner    :accessor wal-owner :initform nil)
+   (checkpoint-floor :accessor wal-checkpoint-floor :initform 0)
    (stream   :accessor wal-stream :initform nil
              :documentation "File stream for appending records.")
    (incomplete :accessor wal-incomplete-p :initform nil
@@ -107,10 +108,11 @@ decrypted and WAL-READ will signal DECRYPTION-FAILED."
            (when existing
              (when (> (sb-posix:stat-nlink (sb-posix:stat (namestring path))) 1)
                (error "WAL must not have multiple hard links."))
-             (multiple-value-bind (records incomplete) (wal-read-raw wal)
-               (setf (wal-incomplete-p wal) incomplete)
-               (when records
-                 (setf (wal-next-id wal) (1+ (tx-record-id (car (last records))))))))
+             (multiple-value-bind (records incomplete offset floor) (wal-read-raw wal)
+               (declare (ignore offset))
+               (setf (wal-incomplete-p wal) incomplete
+                     (wal-checkpoint-floor wal) floor
+                     (wal-next-id wal) (1+ (if records (tx-record-id (car (last records))) floor)))))
            (reopen-stream wal)
            (unless existing (sync-parent-directory path))
            (setf ready t)
@@ -123,6 +125,7 @@ decrypted and WAL-READ will signal DECRYPTION-FAILED."
   (when *durability-hook* (funcall *durability-hook* point)))
 
 (defconstant +frame-magic+ #x4b574c32)
+(defconstant +rotation-magic+ #x4b524f32)
 
 (defun protect-bytes (bytes key)
   (if key (encrypt bytes key)
@@ -134,6 +137,23 @@ decrypted and WAL-READ will signal DECRYPTION-FAILED."
         (unless (equalp (subseq bytes 0 32) (ironclad:digest-sequence :sha256 payload))
           (error "Storage checksum mismatch."))
         payload)))
+
+(defun write-rotation-header (out cutoff key)
+  "A rotated log with no records must not look like a brand new database."
+  (let ((bytes (protect-bytes (uint64-to-octets cutoff) key)))
+    (write-sequence (uint32-to-octets +rotation-magic+) out)
+    (write-byte (length bytes) out)
+    (write-sequence bytes out)))
+
+(defun read-rotation-header (stream)
+  (let ((buf (make-array 4 :element-type '(unsigned-byte 8))))
+    (when (zerop (file-position stream))
+      (if (and (= (read-sequence buf stream) 4) (= (read-uint32 buf 0) +rotation-magic+))
+          (let ((bytes (make-array (read-byte stream) :element-type '(unsigned-byte 8))))
+            (unless (= (length bytes) (read-sequence bytes stream))
+              (error "Truncated WAL rotation header."))
+            bytes)
+          (progn (file-position stream 0) nil)))))
 
 (defun write-frame (out record key)
   (let* ((id (or (tx-record-schema-id record)
@@ -223,14 +243,18 @@ Used for peer catch-up and incremental recovery."
 Do not mistake decoding, decryption or I/O errors for clean end of file."
   (loop with end = (file-length stream)
         with records = nil
+        with header = (read-rotation-header stream)
+        with floor = (if header (read-uint64 (verify-bytes header encryption-key) 0) 0)
         for offset = (file-position stream)
         while (< offset end)
         do (let ((record (read-frame stream end encryption-key)))
-             (unless record (return (values (nreverse records) t offset)))
-             (when (and records (/= (tx-record-id record) (1+ (tx-record-id (first records)))))
+             (unless record (return (values (nreverse records) t offset floor)))
+             (when (and (or records header)
+                        (/= (tx-record-id record)
+                            (1+ (if records (tx-record-id (first records)) floor))))
                (error "Nonconsecutive WAL transaction ~D." (tx-record-id record)))
              (push record records))
-        finally (return (values (nreverse records) nil end))))
+        finally (return (values (nreverse records) nil end floor))))
 
 (defun copy-wal-prefix (path destination &key encryption-key)
   "Copy verified complete frames from a torn WAL to a NEW file.

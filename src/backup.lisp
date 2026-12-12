@@ -115,9 +115,7 @@ Return a ready transactor and the restored block store."
                                (kairos/storage/block:make-encrypted-block-store backend encryption-key)
                                backend)))
                (dolist (block blocks) (kairos/storage/block:block-store-put store (second block)))
-               (when wal
-                 (kairos/checkpoint:create-checkpoint tx)
-                 (setf (kairos/storage/wal::wal-next-id wal) (1+ (kairos/transactor:db-basis tx))))
+               (when wal (kairos/checkpoint:checkpoint-and-truncate tx))
                (setf ready t)
                (values tx store)))
         (when (and wal (not ready)) (kairos/storage/wal:wal-close wal))))))

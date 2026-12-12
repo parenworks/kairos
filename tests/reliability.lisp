@@ -100,6 +100,26 @@
         (is (equal '(("next" . 3))
                    (nth-value 1 (kairos:transact (list (task "next" "Beta"))))))))))
 
+(test rotated-wal-requires-its-checkpoint
+  (uiop:with-temporary-file (:pathname path :type "log")
+    (let* ((checkpoint (kairos/checkpoint:checkpoint-path path))
+           (wal (make-wal path))
+           (tx (make-transactor :schema (project-schema) :wal wal)))
+      (assert (not (probe-file checkpoint)))
+      (unwind-protect
+           (progn
+             (transact tx (list (task 1 "Original")))
+             (signals error (kairos/checkpoint:truncate-wal wal 1))
+             (is (= 1 (length (wal-read wal))))
+             (kairos/checkpoint:checkpoint-and-truncate tx)
+             (wal-close wal)
+             (signals error (make-transactor :schema (project-schema) :wal (make-wal path)))
+             (delete-file checkpoint)
+             (signals error (kairos/checkpoint:make-transactor-with-checkpoint
+                             path :schema (project-schema))))
+        (wal-close wal)
+        (uiop:delete-file-if-exists checkpoint)))))
+
 (test checkpoint-empty-wal-two-restarts
   (uiop:with-temporary-file (:pathname path :type "log")
     (let ((checkpoint (kairos/checkpoint:checkpoint-path path)))

@@ -336,6 +336,8 @@ fsync path."
 
 (defun replay-wal (transactor)
   "Read the WAL and replay all transactions into the indexes."
+  (when (plusp (kairos/storage/wal::wal-checkpoint-floor (transactor-wal transactor)))
+    (error "Rotated WAL requires MAKE-TRANSACTOR-WITH-CHECKPOINT."))
   (let ((records (kairos/storage/wal:wal-read (transactor-wal transactor))))
     (when records
       (let ((basis (transactor-full-db transactor))
