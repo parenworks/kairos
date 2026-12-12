@@ -59,7 +59,7 @@
        (:file "executor" :depends-on ("planner"))))
      (:file "api"          :depends-on ("peer" "query" "transactor" "checkpoint"))
      (:file "wire"         :depends-on ("api" "transactor" "query" "crypto" "metrics"))
-     (:file "backup"       :depends-on ("transactor" "storage" "schema"))
+     (:file "backup"       :depends-on ("transactor" "storage" "schema" "checkpoint"))
      (:file "checkpoint"   :depends-on ("transactor" "storage" "index" "schema"))
      (:file "migration"    :depends-on ("transactor" "schema" "datom"))
      (:file "export"       :depends-on ("transactor" "datom"))

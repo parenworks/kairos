@@ -29,18 +29,37 @@
 (defun backup-to-file (transactor path &key block-store)
   "Create a backup of TRANSACTOR's data at PATH.
 If BLOCK-STORE is provided, its blocks are included in the backup.
-If BLOCK-STORE is nil, only the WAL and schema are backed up.
+If BLOCK-STORE is nil, only the WAL and schema are backed up. Version 1
+requires a complete WAL. It cannot represent a checkpoint or an in-memory
+database with committed data.
 
 Returns the number of bytes written."
+  (bt:with-lock-held ((kairos/transactor::transactor-lock transactor))
+    ;; Check before opening the destination. After checkpoint rotation
+    ;; even a perfectly readable WAL can be missing the entire history.
+    (let ((wal (kairos/transactor:transactor-wal transactor)))
+      (when (kairos/transactor::transactor-write-failure transactor)
+        (error "Reopen the database before backing up an uncertain WAL."))
+      (multiple-value-bind (records incomplete) (when wal (kairos/storage/wal:wal-read wal))
+        (when (or incomplete
+                  (/= (length records) (kairos/transactor:db-basis transactor))
+                  (and records (/= 1 (kairos/storage/wal:tx-record-id (first records)))))
+          (error "Backup v1 requires a complete WAL starting at transaction 1. Preserve the checkpoint and WAL together.")))
+      (when (and wal (probe-file path)
+                 (or (equal (truename path) (truename (kairos/storage/wal:wal-path wal)))
+                     (equal (truename path)
+                            (probe-file (kairos/checkpoint:checkpoint-path
+                                         (kairos/storage/wal:wal-path wal))))))
+        (error "Backup destination must not replace the WAL or checkpoint.")))
+    (write-backup transactor path block-store)))
+
+(defun write-backup (transactor path block-store)
   (let ((schema (kairos/transactor:transactor-schema transactor))
         (wal (kairos/transactor:transactor-wal transactor))
         (blocks (when block-store
                    (kairos/storage/block:block-store-list block-store)))
         (total-bytes 0))
-    (with-open-file (out path :direction :output
-                         :element-type '(unsigned-byte 8)
-                         :if-exists :supersede
-                         :if-does-not-exist :create)
+    (kairos/checkpoint::with-durable-replacement (out path)
       ;; Magic
       (write-uint32 out +backup-magic+)
       (incf total-bytes 4)

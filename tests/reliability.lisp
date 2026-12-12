@@ -98,6 +98,25 @@
         (is (= 1 (kairos/checkpoint:checkpoint-tx-id saved)))
         (is (equal "First" (datom-v (aref (kairos/checkpoint:checkpoint-datoms saved) 0))))))))
 
+(test rotated-log-cannot-replace-a-good-backup
+  (uiop:with-temporary-file (:pathname path :type "log")
+    (uiop:with-temporary-file (:pathname backup :type "kdb")
+      (let ((checkpoint (kairos/checkpoint:checkpoint-path path))
+            (tx (make-transactor :schema (project-schema) :wal (make-wal path))))
+        (assert (not (probe-file checkpoint)))
+        (unwind-protect
+             (progn
+               (transact tx (list (task 1 "Original")))
+               (kairos/backup:backup-to-file tx backup)
+               (let ((original (kairos/backup::read-file-bytes backup)))
+                 (kairos/checkpoint:checkpoint-and-truncate tx)
+                 (signals error (kairos/backup:backup-to-file tx backup))
+                 (transact tx (list (task 2 "Later")))
+                 (signals error (kairos/backup:backup-to-file tx backup))
+                 (is (equalp original (kairos/backup::read-file-bytes backup)))))
+          (wal-close (transactor-wal tx))
+          (uiop:delete-file-if-exists checkpoint))))))
+
 (test rotation-and-writes-recover-together
   (uiop:with-temporary-file (:pathname path :type "log")
     (uiop:with-temporary-file (:pathname copy :type "snapshot")
