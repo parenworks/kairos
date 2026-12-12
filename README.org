@@ -40,6 +40,12 @@ engine.
   when WAL exceeds a configurable size threshold.
 - *Group commit* :: concurrent transaction submissions batch into a
   single WAL fsync.
+- *DuckDB export bridge* :: materialize any basis (current, as-of,
+  since, or history) into a DuckDB database for BI tools: a faithful
+  datoms table and a wide entities pivot (one row per entity, one
+  column per attribute). Exporting a DB-AS-OF basis gives "the data
+  as it stood at that transaction". Works without the DuckDB CLI:
+  the CSVs are written and the finishing command returned.
 - *Query statistics and predicate pushdown* :: every basis carries
   per-attribute statistics (count, value range), maintained as
   transactions commit.  The planner estimates selectivity from real
@@ -294,7 +300,7 @@ the generated reference, so the gap is always visible.
 * Status
 
 Kairos is feature-complete through Phase 10 P4 (security hardening +
-WAL checkpointing) with 785 passing tests.  See =TODO.org= for the
+WAL checkpointing) with 805 passing tests.  See =TODO.org= for the
 full task list and progress.
 
 * License

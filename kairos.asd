@@ -62,6 +62,7 @@
      (:file "backup"       :depends-on ("transactor" "storage" "schema"))
      (:file "checkpoint"   :depends-on ("transactor" "storage" "index" "schema"))
      (:file "migration"    :depends-on ("transactor" "schema" "datom"))
+     (:file "export"       :depends-on ("transactor" "datom"))
      (:file "blob"         :depends-on ("storage" "transactor" "peer" "schema"))))))
 
 (asdf:defsystem #:kairos/tests
@@ -85,6 +86,7 @@
      (:file "wire"      :depends-on ("packages"))
      (:file "backup"    :depends-on ("packages"))
      (:file "migration" :depends-on ("packages"))
+     (:file "export"    :depends-on ("packages"))
      (:file "blob"      :depends-on ("packages"))
      (:file "crypto"    :depends-on ("packages"))
      (:file "checkpoint" :depends-on ("packages"))

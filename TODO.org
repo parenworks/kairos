@@ -463,12 +463,29 @@ transaction) rather than on storage segments.
 
 **Phase 11 P3 results: 785 checks, 0 fail.**
 
-** P4: export bridge (DuckDB, then maybe SQLite)
+** P4: export bridge (DuckDB, then maybe SQLite) [DONE]
 
 Materialize a basis (including as-of bases: "the data as it was at
 quarter close") into DuckDB for BI tools.  Days, not months, and a
 genuine differentiator vs SQL databases.  A SQL frontend compiled to
 Datalog is the much later, ambitious variant.
+
+- [X] KAIROS/EXPORT: EXPORT-DATOMS-CSV (the faithful dump with tx
+      and added columns), EXPORT-ENTITIES-CSV (the wide pivot: one
+      row per entity, one column per attribute, slashes to
+      underscores, lowercase names, latest assertion per cell,
+      retractions leave no cell), both through the view layer so
+      as-of/since/history exports are just a different DB argument
+- [X] EXPORT-DUCKDB: writes both CSVs, then builds the DuckDB file
+      through the CLI when present (CREATE OR REPLACE TABLE ... AS
+      SELECT * FROM read_csv); without the CLI it writes the CSVs
+      and returns the exact finishing command, so nothing blocks
+- [X] CSV layer: comma/quote/newline escaping with doubled internal
+      quotes, bytes as hex, booleans as true/false, NIL as empty
+- [X] Live roundtrip test against a real DuckDB 2.0.1 (skips
+      cleanly when the CLI is absent)
+
+**Phase 11 P4 results: 805 checks, 0 fail.**
 
 ** P5: operational polish (was Phase 10 P5)
 

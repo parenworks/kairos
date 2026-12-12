@@ -158,6 +158,17 @@ authentication, and authorization."))
         #:kairos/storage/wal)
   (:documentation "Unit tests for WAL checkpointing and truncation."))
 
+(defpackage #:kairos/tests/export
+  (:use #:cl #:fiveam
+        #:kairos/export
+        #:kairos/transactor
+        #:kairos/datom
+        #:kairos/schema)
+  (:shadowing-import-from #:kairos/transactor
+                          #:transact #:db #:db-as-of #:db-since
+                          #:db-history #:db-basis #:with-transaction)
+  (:documentation "Tests for the DuckDB export bridge."))
+
 (in-package #:kairos/tests)
 
 (defun run-tests ()

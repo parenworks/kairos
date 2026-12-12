@@ -250,6 +250,19 @@ cl+ssl.  When :auth-provider is set, clients must authenticate before
 performing any operation.  Authorization is role-based (:admin,
 :read-write, :read-only)."))
 
+(defpackage #:kairos/export
+  (:use #:cl)
+  (:export #:export-datoms-csv
+           #:export-entities-csv
+           #:export-duckdb
+           #:duckdb-cli-p)
+  (:documentation
+   "The DuckDB export bridge: materialize a basis, or any view of it
+(as-of, since, history), into CSV files and, when the DuckDB CLI is
+available, into a DuckDB database file for BI tools. EXPORT-DUCKDB
+never blocks on a missing CLI: it writes the CSVs and returns the
+exact command to finish the import."))
+
 (defpackage #:kairos/backup
   (:use #:cl)
   (:export #:backup-to-file
