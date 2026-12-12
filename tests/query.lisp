@@ -403,6 +403,17 @@
 
 ;; ── Streaming results tests ──
 
+(test adaptive-join-keeps-duplicates-and-row-order
+  (let* ((observed nil)
+         (kairos/query/executor:*join-observer* (lambda (&rest args) (push args observed)))
+         (left '(((?id . 1) (?v . "a")) ((?id . 2) (?v . "b")) ((?id . 1) (?v . "c"))))
+         (right '(((?id . 1)) ((?id . 1)))))
+    (is (equal '("c" "a" "c" "a")
+               (mapcar (lambda (r) (cdr (assoc '?v r)))
+                       (kairos/query/executor::adaptive-join left right '(?id)))))
+    (is (= 4 (length (kairos/query/executor::adaptive-join right left '(?id)))))
+    (is (equal '((2 3 :left) (3 2 :right)) observed))))
+
 (test streaming-basic
   "Streaming execution returns the same results as regular execution."
   (let ((tx (make-test-db)))

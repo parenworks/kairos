@@ -778,6 +778,7 @@ rather than just the current ones."))
   (:use #:cl #:kairos/cache #:kairos/transactor #:kairos/schema)
   (:export #:peer
            #:make-peer
+           #:make-memcached-cache
            #:peer-db
            #:peer-cache
            #:peer-storage
@@ -994,6 +995,7 @@ stored alongside segments."))
 (defpackage #:kairos/query/executor
   (:use #:cl)
   (:export #:stats-from-db
+           #:*join-observer*
            #:explain-query #:execute-plan
            #:execute-plan-streaming
            #:execute-query

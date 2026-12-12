@@ -6,7 +6,8 @@
 (in-package #:kairos/peer)
 
 (defclass peer ()
-  ((storage   :initarg :storage :reader peer-storage
+  ((shared :initarg :shared-cache :reader peer-shared-cache :initform nil)
+   (storage   :initarg :storage :reader peer-storage
               :documentation "Block store backing this peer.")
    (cache     :initarg :cache :reader peer-cache
               :initform (kairos/cache:make-cache :capacity 4096)
@@ -34,13 +35,16 @@ Peers never write.  To transact, a peer must either connect to a
 transactor (write-through) or submit transactions to a remote
 transactor via a wire protocol."))
 
-(defun make-peer (&key storage cache transactor schema)
+(defun make-peer (&key storage cache transactor schema shared-cache)
   "Create a new PEER backed by STORAGE and (optionally) a custom CACHE.
 If CACHE is not supplied, a default LRU cache of 4096 entries is used.
 TRANSACTOR is an optional transactor for write-through.
 SCHEMA is the schema to use for queries."
+  (when (and shared-cache (typep storage 'kairos/storage/block:encrypted-block-store))
+    (error "Cannot share decrypted blocks through plaintext Memcached."))
   (make-instance 'peer
                  :storage storage
+                 :shared-cache shared-cache
                  :cache (or cache (kairos/cache:make-cache :capacity 4096))
                  :transactor transactor
                  :schema schema
@@ -99,13 +103,15 @@ Returns the block data (octet vector), or NIL if the block is not found."
       (kairos/cache:cache-get (peer-cache peer) block-id)
     (if hit-p
         cached
-        ;; Cache miss: fetch from storage
-        (let ((storage (peer-storage peer)))
-          (when storage
-            (let ((block (kairos/storage/block:block-store-get storage block-id)))
-              (when block
-                (kairos/cache:cache-put (peer-cache peer) block-id block))
-              block))))))
+        (let* ((storage (peer-storage peer))
+               (cache (peer-shared-cache peer))
+               (remote (shared-block cache block-id))
+               (block (or remote (and storage (kairos/storage/block:block-store-get-verified
+                                               storage block-id)))))
+          (when block
+            (unless remote (shared-block cache block-id block))
+            (kairos/cache:cache-put (peer-cache peer) block-id block))
+          block))))
 
 (defun peer-fetch-block-verified (peer block-id)
   "Fetch and verify a block from storage, using the peer's cache.

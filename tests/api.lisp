@@ -275,6 +275,17 @@
       (is (= 1 hits))
       (is (= 1 misses)))))
 
+(test shared-cache-binary-framing
+  (uiop:with-temporary-file (:stream stream :direction :io :element-type '(unsigned-byte 8))
+    ;; Reserve the bytes overwritten by the GET command, then supply a response.
+    (kairos/peer::cache-command stream "get sample")
+    (kairos/peer::cache-command stream "VALUE sample 0 5")
+    (write-sequence #(1 0 13 10 255) stream)
+    (kairos/peer::cache-command stream "")
+    (kairos/peer::cache-command stream "END")
+    (file-position stream 0)
+    (is (equalp #(1 0 13 10 255) (kairos/peer::read-shared-block stream "sample")))))
+
 (test peer-rechecks-cached-bytes
   (let* ((storage (kairos/storage/block:make-memory-block-store))
          (bytes (babel:string-to-octets "original"))

@@ -49,7 +49,8 @@
        (:file "avet")
        (:file "vaet")))
      (:file "transactor"   :depends-on ("storage" "index" "schema"))
-     (:file "peer"         :depends-on ("storage" "index" "cache" "transactor"))
+     (:file "memcached"    :depends-on ("storage"))
+     (:file "peer"         :depends-on ("storage" "index" "cache" "transactor" "memcached"))
      (:module "query"
       :depends-on ("datom" "index" "schema" "transactor")
       :components

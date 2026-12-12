@@ -280,6 +280,29 @@ range [V-MIN, V-MAX] (the predicate-pushdown path)."
       (push (cons v (kairos/datom:datom-v datom)) bindings))
     bindings))
 
+(defvar *join-observer* nil
+  "Optional per-query function of left row count, right row count and build side.")
+
+(defun adaptive-join (left right vars)
+  "If RIGHT is smaller, only allocate buckets for keys seen on that side.
+Preserve the original right-major order, including duplicates and LIMIT."
+  (let* ((n (length left)) (m (length right)) (small-right (< m n)))
+    (when *join-observer* (funcall *join-observer* n m (if small-right :right :left)))
+    (when (and left right)
+      (let ((table (if small-right
+                       (let ((matches (make-hash-table :test 'equal)))
+                         (dolist (row right)
+                           (setf (gethash (binding-key row vars) matches) nil))
+                         (dolist (row left)
+                           (let ((key (binding-key row vars)))
+                             (when (nth-value 1 (gethash key matches))
+                               (push row (gethash key matches)))))
+                         matches)
+                       (build-hash-table left vars))))
+        (loop for r in right
+              append (loop for l in (gethash (binding-key r vars) table)
+                           collect (merge-bindings l r)))))))
+
 (defun execute-join (op)
   "Execute a hash join: compute left and right, then join on shared vars."
   (let* ((left-rows (execute-op (kairos/query/compiler:op-join-left op)))
@@ -290,12 +313,7 @@ range [V-MIN, V-MAX] (the predicate-pushdown path)."
         (loop for l in left-rows
               append (loop for r in right-rows
                            collect (merge-bindings l r)))
-        ;; Hash join on join-vars
-        (let ((table (build-hash-table left-rows join-vars)))
-          (loop for r in right-rows
-                for key = (binding-key r join-vars)
-                append (loop for l in (gethash key table nil)
-                             collect (merge-bindings l r)))))))
+        (adaptive-join left-rows right-rows join-vars))))
 
 (defun build-hash-table (rows join-vars)
   "Build a hash table from ROWS keyed by the values of JOIN-VARS."
