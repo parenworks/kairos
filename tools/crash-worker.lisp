@@ -1,0 +1,52 @@
+;;;; SPDX-License-Identifier: AGPL-3.0-or-later
+;;;; Child of crash-check.py. All files live in a fresh test directory.
+
+(push (uiop:pathname-parent-directory-pathname (uiop:pathname-directory-pathname *load-truename*))
+      asdf:*central-registry*)
+(ql:quickload :kairos :silent t)
+(in-package #:kairos/transactor)
+
+(defun check-recovered (tx minimum maximum)
+  (let* ((head (db-basis tx))
+         (view (transactor-db tx))
+         (wal (transactor-wal tx)))
+    (assert (<= minimum head maximum))
+    (assert (equal (view-pull (db-as-of view 1) 1) '(:task/name "Initial")))
+    (assert (equal (view-pull view 1)
+                   (if (= head 1) '(:task/name "Initial") '(:task/name "Changed"))))
+    (assert (equal (view-pull view 2) (when (= head 2) '(:task/name "Second"))))
+    (assert (= (length (view-scan-datoms (db-history view))) (if (= head 1) 1 4)))
+    (if (kairos/storage/wal:wal-incomplete-p wal)
+        (assert (handler-case (progn (transact tx (list (kairos:make-datom 3 :task/name "No"))) nil)
+                  (error () t)))
+        (assert (= (1+ head) (basis-tx-id (transact tx (list (kairos:make-datom 3 :task/name "Next")))))))))
+
+(defun interrupt-writer (tx target occurrence)
+  (flet ((cut (point)
+           (when (and (string-equal point target) (zerop (decf occurrence)))
+             ;; Bypass unwind-protect, stream finalization and normal shutdown.
+             (sb-ext:exit :code 83 :abort t))))
+    (transact tx (list (kairos:make-datom 1 :task/name "Initial")))
+    (format t "~&ACK 1~%")
+    (finish-output)
+    (let ((kairos/storage/wal::*durability-hook* #'cut))
+      (transact tx (list (kairos:make-datom 1 :task/name "Changed")
+                         (kairos:make-datom 2 :task/name "Second")))
+      (format t "~&ACK 2~%")
+      (finish-output)
+      (cut :ack)
+      (kairos/checkpoint:checkpoint-and-truncate tx)
+      (error "Requested boundary not reached."))))
+
+(destructuring-bind (mode file a b) (uiop:command-line-arguments)
+  (let ((tx (kairos/checkpoint:make-transactor-with-checkpoint
+             file :schema (kairos:defschema (:task/name :db.type/string :db.card/one)))))
+    (unwind-protect
+         (cond ((equal mode "check") (check-recovered tx (parse-integer a) (parse-integer b)))
+               ((equal mode "hold")
+                (write-line "LOCKED")
+                (finish-output)
+                (read-line))
+               ((equal mode "cut") (interrupt-writer tx a (parse-integer b)))
+               (t (error "Unexpected mode.")))
+      (kairos/storage/wal:wal-close (transactor-wal tx)))))
