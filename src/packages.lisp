@@ -620,6 +620,7 @@ enabling reverse navigation without scanning the EAVT index."))
            #:basis-tx-id
            #:basis-indexes
            #:basis-schema
+           #:basis-stats
            #:basis-index
            #:basis-empty-p
            #:basis-view
@@ -640,6 +641,7 @@ enabling reverse navigation without scanning the EAVT index."))
            #:view-range-eavt
            #:view-lookup-attribute
            #:view-lookup-value
+           #:view-range-avet
            #:view-lookup-ref
            #:transactor-full-db
            #:tx-assert
@@ -796,8 +798,11 @@ evaluation."))
            #:op-scan-e-var
            #:op-scan-a-var
            #:op-scan-v-var
+           #:op-scan-v-min
+           #:op-scan-v-max
            #:op-scan-variables
            #:op-join
+           #:make-op-join
            #:op-join-p
            #:op-join-left
            #:op-join-right
@@ -850,7 +855,16 @@ with respect to the schema."))
 (defpackage #:kairos/query/planner
   (:use #:cl)
   (:export #:optimize-plan
+           #:query-stats
+           #:make-query-stats
+           #:query-stats-attribute-cardinality
+           #:query-stats-attribute-range
+           #:query-stats-unique-attributes
+           #:query-stats-total-datoms
            #:estimate-selectivity
+           #:estimate-filter-selectivity
+           #:find-pushable-scan
+           #:collect-scans
            #:estimate-cardinality
            #:reorder-joins
            #:push-down-filters
@@ -871,7 +885,7 @@ stored alongside segments."))
 
 (defpackage #:kairos/query/executor
   (:use #:cl)
-  (:export #:execute-plan
+  (:export #:stats-from-db #:execute-plan
            #:execute-plan-streaming
            #:execute-query
            #:result-rows

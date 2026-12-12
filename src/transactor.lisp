@@ -18,18 +18,27 @@
               :documentation "Alist of index keyword → index object.")
    (schema    :reader basis-schema :initarg :schema
               :initform (kairos/schema:make-schema)
-              :documentation "Schema at this basis point."))
+              :documentation "Schema at this basis point.")
+   (stats     :reader basis-stats :initarg :stats
+              :initform (make-hash-table :test 'eq)
+              :documentation "Per-attribute statistics for the planner:
+an eq hash of attribute name to a plist (:count n :min x :max y).
+COUNT tracks active assertions; MIN and MAX are the extremes seen
+(numbers or strings; other value types carry no range). Retractions
+decrement the count; the range is a monotone approximation, good
+enough for estimation and predicate pushdown bounds."))
   (:documentation
    "A database basis: an immutable snapshot of the database at a specific
 transaction.  The transactor publishes a new basis after each committed
 transaction; peers read from the latest published basis.
 
-A basis is identified by its TX-ID and contains the four indexes and
-the schema as of that transaction.  The indexes contain ALL datoms -
-both assertions (added-p=t) and retractions (added-p=nil) - so that
-time-travel views can be constructed without copying data."))
+A basis is identified by its TX-ID and contains the four indexes, the
+schema, and the per-attribute statistics as of that transaction.  The
+indexes contain ALL datoms - both assertions (added-p=t) and
+retractions (added-p=nil) - so that time-travel views can be
+constructed without copying data."))
 
-(defun make-basis (&key tx-id indexes schema)
+(defun make-basis (&key tx-id indexes schema stats)
   "Create a new BASIS."
   (make-instance 'basis :tx-id (or tx-id 0)
                         :indexes (or indexes
@@ -37,7 +46,8 @@ time-travel views can be constructed without copying data."))
                                            :aevt (kairos/index/aevt:make-aevt-index)
                                            :avet (kairos/index/avet:make-avet-index)
                                            :vaet (kairos/index/vaet:make-vaet-index)))
-                        :schema (or schema (kairos/schema:make-schema))))
+                        :schema (or schema (kairos/schema:make-schema))
+                        :stats (or stats (make-hash-table :test 'eq))))
 
 (defun basis-index (basis keyword)
   "Return the index named KEYWORD from BASIS.
@@ -192,6 +202,17 @@ tx is greater than the datom's tx and within the view's range."
    (kairos/index/avet:avet-lookup-value (basis-view-index view :avet) attribute value)
    view))
 
+(defun view-range-avet (view attribute v-min v-max)
+  "Return all active datoms with ATTRIBUTE and values in the inclusive
+[V-MIN, V-MAX] in VIEW. The predicate-pushdown path: a comparison
+predicate on a scan's value variable becomes this range scan, which
+skips every datom outside the range instead of filtering after the
+join."
+  (view-filter-datoms
+   (kairos/index/avet:avet-range (basis-view-index view :avet)
+                                 attribute v-min v-max)
+   view))
+
 (defun view-lookup-ref (view entity-id)
   "Return all active datoms referencing ENTITY-ID in VIEW."
   (view-filter-datoms
@@ -342,10 +363,48 @@ incur."
       (setf eavt (kairos/index/eavt:eavt-bulk-insert eavt all)
             aevt (kairos/index/aevt:aevt-bulk-insert aevt all)
             avet (kairos/index/avet:avet-bulk-insert avet all)
-            vaet (kairos/index/vaet:vaet-bulk-insert vaet all)))
-    (make-basis :tx-id tx-id
-                :indexes (list :eavt eavt :aevt aevt :avet avet :vaet vaet)
-                :schema (basis-schema basis))))
+            vaet (kairos/index/vaet:vaet-bulk-insert vaet all))
+      ;; Fold over ALL, never ALL-DATOMS: NREVERSE reuses the list
+      ;; cells, so the original binding is undefined afterwards
+      ;; (typically the one-element tail).
+      (make-basis :tx-id tx-id
+                  :indexes (list :eavt eavt :aevt aevt :avet avet :vaet vaet)
+                  :schema (basis-schema basis)
+                  :stats (fold-into-stats (basis-stats basis) all)))))
+
+(defun fold-into-stats (stats datoms)
+  "Return a new stats table with DATOMS folded into STATS, which is
+left untouched (bases are immutable; the copy is O(attributes)).
+Assertions update the count and the min/max range; retractions only
+decrement the count, leaving the range as a monotone approximation."
+  (let ((copy (make-hash-table :test 'eq)))
+    (maphash (lambda (attr entry) (setf (gethash attr copy) entry)) stats)
+    (map nil
+         (lambda (d)
+           (let* ((attr (kairos/datom:datom-a d))
+                  (entry (or (gethash attr copy) '(:count 0)))
+                  (v (kairos/datom:datom-v d)))
+             (if (kairos/datom:datom-added-p d)
+                 (let ((count (1+ (getf entry :count 0)))
+                       (min (getf entry :min))
+                       (max (getf entry :max)))
+                   ;; Ranges only for value types that compare within
+                   ;; themselves; an attribute's values share one schema
+                   ;; type, so the range never mixes types.
+                   (cond ((numberp v)
+                          (setf min (if (numberp min) (min min v) v)
+                                max (if (numberp max) (max max v) v)))
+                         ((stringp v)
+                          (setf min (if (stringp min) (if (string< min v) min v) v)
+                                max (if (stringp max) (if (string> max v) max v) v))))
+                   (setf (gethash attr copy)
+                         (list :count count :min min :max max)))
+                 (setf (gethash attr copy)
+                       (list :count (max 0 (1- (getf entry :count 0)))
+                             :min (getf entry :min)
+                             :max (getf entry :max))))))
+         datoms)
+    copy))
 
 (defun validate-datoms (datoms schema)
   "Validate DATOMS (a list or vector) against SCHEMA.

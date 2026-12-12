@@ -73,3 +73,15 @@ Escape hatch: SBCL's native sb-thread HAS condition-broadcast, and
 kairos already depends on SBCL in the storage layer (sb-posix fsync),
 so swapping the concurrency layer is a contained refactor if it ever
 becomes necessary.
+
+## The NREVERSE trap (found via the P3 stats fold, 2026-12-12)
+
+APPLY-TRANSACTION ends with (let ((all (nreverse all-datoms))) ...):
+NREVERSE REUSES THE LIST CELLS, so the original all-datoms binding is
+UNDEFINED afterwards (in practice it degenerates to a one-element
+tail). The index bulk-inserts always used ALL (correct); the P3 stats
+fold first used ALL-DATOMS and silently lost every datom but the last
+of each transaction. Symptom signature: per-batch aggregation that
+keeps only the final element = check for an NREVERSE'd list being
+read through its original binding. Never read a list after passing it
+to NREVERSE; use REVERSE (copying) or read the reversed binding only.

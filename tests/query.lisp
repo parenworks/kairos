@@ -460,3 +460,228 @@
           (is (= 3 count))
           (is (= 3 (length names))))))))
 )
+
+
+(defun descend-input (op)
+  "Descend one input level through wrapper operations (distinct,
+project, filter) to reach scans, joins, and filters in tests."
+  (cond ((kairos/query/compiler:op-distinct-p op)
+         (kairos/query/compiler:op-distinct-input op))
+        ((kairos/query/compiler:op-project-p op)
+         (kairos/query/compiler:op-project-input op))
+        ((kairos/query/compiler:op-filter-p op)
+         (kairos/query/compiler:op-filter-input op))
+        (t nil)))
+
+;; ── Basis statistics (Phase 11 P3) ──
+
+(test basis-stats-count-and-range
+  "APPLY-TRANSACTION folds per-attribute statistics: active assertion
+counts and numeric min/max ranges."
+  (let ((tx (kairos/transactor:make-transactor :schema (make-test-schema))))
+    (kairos/transactor:transact tx (list (kairos/datom:make-datom 1 :person/age 30)))
+    (kairos/transactor:transact tx (list (kairos/datom:make-datom 2 :person/age 25)
+                                         (kairos/datom:make-datom 3 :person/age 35)))
+    (let ((entry (gethash :person/age
+                          (kairos/transactor:basis-stats
+                           (kairos/transactor:transactor-full-db tx)))))
+      (is (= 3 (getf entry :count)))
+      (is (= 25 (getf entry :min)))
+      (is (= 35 (getf entry :max))))
+    ;; A retraction decrements the count; the range is approximate.
+    (kairos/transactor:transact tx (list (kairos/datom:make-datom 3 :person/age 35 0 nil)))
+    (let ((entry (gethash :person/age
+                          (kairos/transactor:basis-stats
+                           (kairos/transactor:transactor-full-db tx)))))
+      (is (= 2 (getf entry :count))))))
+
+(test basis-stats-string-range
+  "String values carry a min/max range too (lexicographic)."
+  (let ((tx (kairos/transactor:make-transactor :schema (make-test-schema))))
+    (kairos/transactor:transact tx (list (kairos/datom:make-datom 1 :person/name "carol")
+                                         (kairos/datom:make-datom 2 :person/name "alice")))
+    (let ((entry (gethash :person/name
+                          (kairos/transactor:basis-stats
+                           (kairos/transactor:transactor-full-db tx)))))
+      (is (string= "alice" (getf entry :min)))
+      (is (string= "carol" (getf entry :max))))))
+
+(test stats-from-db-shape
+  "STATS-FROM-DB derives the planner's statistics from a basis:
+cardinalities, ranges, unique attributes from the schema, and the
+total as the sum of counts."
+  (let* ((tx (make-test-db))
+         (stats (kairos/query/executor:stats-from-db
+                 (kairos/transactor:transactor-db tx))))
+    (is (= 3 (gethash :person/age
+                      (kairos/query/planner:query-stats-attribute-cardinality
+                       stats))))
+    (is (equal '(25 . 35)
+               (gethash :person/age
+                        (kairos/query/planner:query-stats-attribute-range stats))))
+    (is-true (gethash :person/email
+                      (kairos/query/planner:query-stats-unique-attributes stats)))
+    (is (= 15 (kairos/query/planner:query-stats-total-datoms stats)))))
+
+;; ── Selectivity estimates from real numbers ──
+
+(test estimate-selectivity-constant-value
+  "A scan with a constant value on a unique attribute estimates
+1/total; on a regular attribute, 1/cardinality."
+  (let* ((tx (make-test-db))
+         (stats (kairos/query/executor:stats-from-db
+                 (kairos/transactor:transactor-db tx)))
+         (plan (kairos/query/compiler:compile-query
+                (parse-query '(q :select (?e)
+                                 :where ((?e :person/email "alice@example.com"))))))
+         (scan (descend-input
+                (descend-input
+                 (kairos/query/compiler:query-plan-operations plan)))))
+    (is (< (kairos/query/planner:estimate-selectivity scan stats) 0.5))
+    ;; Without stats a constant-value scan estimates 1/default-cardinality.
+    (is (= 1/100 (kairos/query/planner:estimate-selectivity scan nil)))))
+
+(test estimate-selectivity-attribute-cardinality
+  "An attribute-bound scan estimates cardinality / total."
+  (let* ((tx (make-test-db))
+         (stats (kairos/query/executor:stats-from-db
+                 (kairos/transactor:transactor-db tx)))
+         (plan (kairos/query/compiler:compile-query
+                (parse-query '(q :select (?e)
+                                 :where ((?e :person/age ?age))))))
+         (scan (descend-input
+                (descend-input
+                 (kairos/query/compiler:query-plan-operations plan)))))
+    ;; 3 ages of 15 total datoms = 1/5 (exact rational arithmetic)
+    (is (= 1/5 (kairos/query/planner:estimate-selectivity scan stats)))))
+
+(test estimate-filter-selectivity-range
+  "A comparison filter estimates the fraction of the attribute's
+value range it keeps: (> ?age 28) with ages 25..35 keeps 7/10."
+  (let* ((tx (make-test-db))
+         (stats (kairos/query/executor:stats-from-db
+                 (kairos/transactor:transactor-db tx)))
+         (plan (kairos/query/compiler:compile-query
+                (parse-query '(q :select (?e)
+                                 :where ((?e :person/age ?age)
+                                         (> ?age 28))))))
+         (filter (descend-input
+                  (descend-input
+                   (kairos/query/compiler:query-plan-operations plan)))))
+    (is (kairos/query/compiler:op-filter-p filter))
+    (is (= 7/10 (kairos/query/planner:estimate-filter-selectivity
+                 (kairos/query/compiler:op-filter-predicate filter)
+                 (kairos/query/compiler:op-filter-input filter)
+                 stats)))))
+
+;; ── Join reordering ──
+
+(test reorder-joins-most-selective-first
+  "REORDER-JOINS rebuilds the join tree so the smallest estimated
+cardinality scan executes first, and the query still answers
+correctly."
+  (let* ((tx (make-test-db))
+         (db (kairos/transactor:transactor-db tx))
+         (stats (kairos/query/executor:stats-from-db db))
+         (plan (kairos/query/compiler:compile-query
+                (parse-query '(q :select (?name)
+                                 :where ((?p :person/employer ?c)
+                                         (?c :company/city "London")
+                                         (?p :person/name ?name))))))
+         ;; DESCEND-INPUT reaches the bare join tree; REORDER-JOINS on
+         ;; a bare join returns the rebuilt bare join.
+         (original (descend-input
+                    (descend-input
+                     (kairos/query/compiler:query-plan-operations plan))))
+         (reordered (kairos/query/planner:reorder-joins original stats)))
+    ;; The reordered tree is still a join, and its first-executed
+    ;; scan (leftmost leaf) is the one with the smallest estimated
+    ;; cardinality of all scans in the tree.
+    (is (kairos/query/compiler:op-join-p reordered))
+    (let ((leftmost (loop for op = reordered then (kairos/query/compiler:op-join-left op)
+                          while (kairos/query/compiler:op-join-p op)
+                          finally (return op))))
+      (let ((cards (mapcar (lambda (s)
+                             (kairos/query/planner:estimate-cardinality s stats))
+                           (kairos/query/planner:collect-scans reordered))))
+        (is (= (apply #'min cards)
+               (kairos/query/planner:estimate-cardinality leftmost stats)))))
+    ;; And the answers are unchanged.
+    (let ((rows (kairos/query/executor:execute-plan
+                 (kairos/query/planner:optimize-plan plan stats)
+                 :db db :rules nil :stats stats)))
+      (is (= 2 (length rows)))
+      (is-true (find "Alice" rows :key (lambda (r) (row-value r '?name))
+                     :test #'string=))
+      (is-true (find "Carol" rows :key (lambda (r) (row-value r '?name))
+                     :test #'string=)))))
+
+;; ── Predicate pushdown ──
+
+(test predicate-pushdown-rewrites-scan
+  "A comparison on a scan's value variable rewrites the scan to an
+AVET range with bounds from the statistics: (> ?age 28) over ages
+25..35 narrows the scan to [28, 35] and keeps the strict filter."
+  (let* ((tx (make-test-db))
+         (db (kairos/transactor:transactor-db tx))
+         (stats (kairos/query/executor:stats-from-db db))
+         (plan (kairos/query/compiler:compile-query
+                (parse-query '(q :select (?e)
+                                 :where ((?e :person/age ?age)
+                                         (> ?age 28))))))
+         (ops (let ((kairos/query/planner:*stats* stats))
+                (kairos/query/planner:push-down-filters
+                 (kairos/query/compiler:query-plan-operations plan)))))
+    ;; The filter stays (strict >), but the scan under it carries
+    ;; the narrowed range.
+    (is (kairos/query/compiler:op-filter-p (descend-input (descend-input ops))))
+    (let ((scan (kairos/query/planner:find-pushable-scan ops '?age)))
+      (is-true scan)
+      (is (eq :avet (kairos/query/compiler:op-scan-index-type scan)))
+      (is (= 28 (kairos/query/compiler:op-scan-v-min scan)))
+      (is (= 35 (kairos/query/compiler:op-scan-v-max scan))))))
+
+(test predicate-pushdown-drops-nonstrict-filter
+  "A non-strict comparison (<=) is exactly its inclusive range: the
+filter disappears and the scan alone answers."
+  (let* ((tx (make-test-db))
+         (db (kairos/transactor:transactor-db tx))
+         (stats (kairos/query/executor:stats-from-db db))
+         (plan (kairos/query/compiler:compile-query
+                (parse-query '(q :select (?e)
+                                 :where ((?e :person/age ?age)
+                                         (<= ?age 30))))))
+         (ops (let ((kairos/query/planner:*stats* stats))
+                (kairos/query/planner:push-down-filters
+                 (kairos/query/compiler:query-plan-operations plan)))))
+    ;; No filter remains: the scan answers exactly.
+    (let ((scan (descend-input (descend-input ops))))
+      (is (kairos/query/compiler:op-scan-p scan))
+      (is (= 25 (kairos/query/compiler:op-scan-v-min scan)))
+      (is (= 30 (kairos/query/compiler:op-scan-v-max scan))))))
+
+(test predicate-pushdown-query-results
+  "End to end: queries with comparison predicates answer correctly
+through the pushed-down range scans (execute-query now derives
+statistics automatically)."
+  (let* ((tx (make-test-db))
+         (db (kairos/transactor:transactor-db tx)))
+    (flet ((names (form)
+             (sort (mapcar (lambda (r) (row-value r '?name))
+                           (kairos/query/executor:execute-query form :db db))
+                   #'string<)))
+      (is (equal '("Carol")
+                 (names '(q :select (?name)
+                        :where ((?p :person/age ?age)
+                                (?p :person/name ?name)
+                                (> ?age 30))))))
+      (is (equal '("Alice" "Bob")
+                 (names '(q :select (?name)
+                        :where ((?p :person/age ?age)
+                                (?p :person/name ?name)
+                                (<= ?age 30))))))
+      (is (equal '("Bob")
+                 (names '(q :select (?name)
+                        :where ((?p :person/age ?age)
+                                (?p :person/name ?name)
+                                (= ?age 25)))))))))

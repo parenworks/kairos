@@ -105,11 +105,59 @@ SLOT: generator - a closure that returns the next batch of rows, or NIL."
 (defun execute-query (query &key db rules stats schema)
   "Parse, compile, plan, and execute a Datalog QUERY in one call.
 This is the convenience entry point; for repeated queries, use
-COMPILE-QUERY once and EXECUTE-PLAN many times."
-  (let* ((parsed (kairos/query/parser:parse-query query))
+COMPILE-QUERY once and EXECUTE-PLAN many times.
+
+When STATS is not supplied it is derived from DB: per-attribute
+counts and value ranges from the basis statistics, unique attributes
+from the schema. The planner then orders joins and pushes predicates
+on real numbers."
+  (let* ((stats (or stats (stats-from-db db)))
+         (parsed (kairos/query/parser:parse-query query))
          (plan (kairos/query/compiler:compile-query parsed schema))
          (optimized (kairos/query/planner:optimize-plan plan stats)))
     (execute-plan optimized :db db :rules rules :stats stats)))
+
+(defun stats-from-db (db)
+  "Build QUERY-STATS from DB (a basis or basis-view): per-attribute
+counts and min/max from the basis statistics table, unique attributes
+from the schema, total datoms as the sum of the per-attribute counts.
+NIL when DB carries nothing usable."
+  (when db
+    (let ((basis (if (typep db 'kairos/transactor:basis-view)
+                     (kairos/transactor:basis-view-source db)
+                     db)))
+      (when (typep basis 'kairos/transactor:basis)
+        (let ((stats (kairos/query/planner:make-query-stats))
+              (total 0))
+          (maphash
+           (lambda (attr entry)
+             (let ((count (getf entry :count 0)))
+               (setf (gethash attr
+                             (kairos/query/planner:query-stats-attribute-cardinality
+                              stats))
+                     count)
+               (let ((min (getf entry :min))
+                     (max (getf entry :max)))
+                 (when (and min max)
+                   (setf (gethash attr
+                                 (kairos/query/planner:query-stats-attribute-range
+                                  stats))
+                         (cons min max))))
+               (incf total count)))
+           (kairos/transactor:basis-stats basis))
+          (setf (kairos/query/planner:query-stats-total-datoms stats) total)
+          ;; Unique attributes come from the schema.
+          (maphash
+           (lambda (name attr)
+             (declare (ignore name))
+             (when (kairos/schema:attribute-unique attr)
+               (setf (gethash (kairos/schema:attribute-name attr)
+                              (kairos/query/planner:query-stats-unique-attributes
+                               stats))
+                     t)))
+           (kairos/schema:schema-attributes
+            (kairos/transactor:basis-schema basis)))
+          stats)))))
 
 (defun result-rows (result)
   "Return the list of rows from an execution RESULT."
@@ -156,15 +204,19 @@ Each binding row is an alist of (var . value)."
         (a (kairos/query/compiler:op-scan-a-var op))
         (v (kairos/query/compiler:op-scan-v-var op))
         (vars (kairos/query/compiler:op-scan-variables op)))
-    (let ((datoms (scan-index db index-type e a v)))
+    (let ((datoms (scan-index db index-type e a v
+                              (kairos/query/compiler:op-scan-v-min op)
+                              (kairos/query/compiler:op-scan-v-max op))))
       ;; Convert each datom to a binding row
       (mapcar (lambda (d)
                 (bind-datom d e a v vars))
               datoms))))
 
-(defun scan-index (db index-type e a v)
+(defun scan-index (db index-type e a v &optional (v-min nil) (v-max nil))
   "Scan the appropriate index of DB for datoms matching (e a v).
-Constants are used directly; variables match anything."
+Constants are used directly; variables match anything. V-MIN and
+V-MAX, when both given, narrow an AVET scan to the inclusive value
+range [V-MIN, V-MAX] (the predicate-pushdown path)."
   (let ((e-const (if (kairos/query/parser:variable-p e) nil e))
         (a-const (if (kairos/query/parser:variable-p a) nil a))
         (v-const (if (kairos/query/parser:variable-p v) nil v)))
@@ -187,11 +239,16 @@ Constants are used directly; variables match anything."
            (kairos/transactor:view-lookup-attribute db a-const)
            (kairos/transactor:view-range-eavt db 0 most-positive-fixnum)))
       (:avet
-       (if a-const
-           (if v-const
-               (kairos/transactor:view-lookup-value db a-const v-const)
-               (kairos/transactor:view-lookup-attribute db a-const))
-           (kairos/transactor:view-range-eavt db 0 most-positive-fixnum)))
+       (cond
+         ;; Predicate pushdown: the narrowed value range.
+         ((and a-const v-min v-max)
+          (kairos/transactor:view-range-avet db a-const v-min v-max))
+         (a-const
+          (if v-const
+              (kairos/transactor:view-lookup-value db a-const v-const)
+              (kairos/transactor:view-lookup-attribute db a-const)))
+         (t
+          (kairos/transactor:view-range-eavt db 0 most-positive-fixnum))))
       (:vaet
        (if v-const
            (kairos/transactor:view-lookup-ref db v-const)

@@ -22,13 +22,20 @@ Slots:
   e-var       - Variable or constant for entity position.
   a-var       - Variable or constant for attribute position.
   v-var       - Variable or constant for value position.
-  variables   - List of variables this scan binds."
+  variables   - List of variables this scan binds.
+  v-min       - Inclusive lower value bound for the scan, or NIL.
+  v-max       - Inclusive upper value bound for the scan, or NIL.
+                Set by predicate pushdown: a comparison on the scan's
+                value variable narrows the scan to [V-MIN, V-MAX]
+                through the AVET index. NIL means unbounded."
   (index-type :eavt :type keyword)
   (attribute nil)
   (e-var nil)
   (a-var nil)
   (v-var nil)
-  (variables nil :type list))
+  (variables nil :type list)
+  (v-min nil)
+  (v-max nil))
 
 (defstruct (op-join (:include op))
   "Hash join of two sub-plans on shared variables.

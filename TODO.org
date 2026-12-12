@@ -429,11 +429,39 @@ lock-free.  Unlocks: OLTP read scaling AND parallel analytics scans
 
 **Phase 11 P2 results: 754 checks, 0 fail.**
 
-** P3: segment statistics + planner cost model
+** P3: segment statistics + planner cost model [DONE]
 
 Store min/max/count per attribute in segment metadata; planner uses
 real numbers for join ordering and adds predicate pushdown and
 partition pruning.  Unlocks: credible large-scale analytics.
+
+Terminology note: the query path's "segments" are the basis indexes,
+so the statistics live on the basis (one hash, folded per
+transaction) rather than on storage segments.
+
+- [X] Every basis carries per-attribute stats (:count, :min, :max for
+      numbers and strings), folded incrementally in
+      APPLY-TRANSACTION; retractions decrement the count, the range
+      is a monotone approximation
+- [X] EXECUTE-QUERY derives QUERY-STATS from the basis automatically
+      (cardinalities, ranges, unique attributes from the schema,
+      total as the sum of counts); no caller passes stats anymore
+- [X] Real selectivity: constant-value scans 1/cardinality (1/total
+      for unique attributes), attribute scans cardinality/total,
+      range scans the fraction of the value range, comparison filters
+      the fraction of the range they keep
+- [X] REORDER-JOINS implemented for real (was a stub): greedy
+      smallest-cardinality-first, then most shared variables
+- [X] Predicate pushdown: (= < > <= >=) on a scan's value variable
+      rewrites the scan into an AVET range with bounds from the
+      statistics; non-strict comparisons and equality drop the filter
+      entirely, strict ones keep it over the narrowed scan
+- [X] FIXED en route: the stats fold exposed a latent NREVERSE bug
+      in APPLY-TRANSACTION (the original list binding is undefined
+      after NREVERSE; the indexes always used the reversed copy,
+      the fold initially used the mangled original)
+
+**Phase 11 P3 results: 785 checks, 0 fail.**
 
 ** P4: export bridge (DuckDB, then maybe SQLite)
 

@@ -39,7 +39,13 @@ engine.
   time bounded regardless of transaction history.  Automatic rotation
   when WAL exceeds a configurable size threshold.
 - *Group commit* :: concurrent transaction submissions batch into a
-  single WAL fsync.  One leader appends every pending transaction and
+  single WAL fsync.
+- *Query statistics and predicate pushdown* :: every basis carries
+  per-attribute statistics (count, value range), maintained as
+  transactions commit.  The planner estimates selectivity from real
+  numbers, reorders joins most-selective-first, and pushes comparison
+  predicates on a scan's value into AVET range scans: (> ?age 30)
+  narrows the scan instead of filtering after the join.  One leader appends every pending transaction and
   syncs once for the whole batch, so N concurrent transactions pay
   one disk flush instead of N.  Validation stays in the submitting
   thread, each transaction keeps its own id, basis view, and
@@ -288,7 +294,7 @@ the generated reference, so the gap is always visible.
 * Status
 
 Kairos is feature-complete through Phase 10 P4 (security hardening +
-WAL checkpointing) with 754 passing tests.  See =TODO.org= for the
+WAL checkpointing) with 785 passing tests.  See =TODO.org= for the
 full task list and progress.
 
 * License
