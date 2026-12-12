@@ -247,7 +247,7 @@ Priority order for commercial deployment.  The index layer is fast
 enough for production; these items address the infrastructure gaps
 that prevent real-world deployment.
 
-** P1 — TLS + authentication on the wire protocol [3/3] - COMPLETE
+** P1 - TLS + authentication on the wire protocol [3/3] - COMPLETE
 Nothing else matters if the database is network-accessible without
 auth.  The wire protocol currently sends datoms in cleartext over TCP
 with no authentication.
@@ -266,7 +266,7 @@ with no authentication.
   - Per-attribute visibility rules (optional, deferred)
   - Reject transact/query operations based on role
 
-** P2 — Encryption at rest for WAL and block store [2/2] - COMPLETE
+** P2 - Encryption at rest for WAL and block store [2/2] - COMPLETE
 Regulatory requirement for most commercial use (HIPAA, SOC2, GDPR).
 The WAL and block store currently write plaintext to disk.
 
@@ -281,10 +281,10 @@ The WAL and block store currently write plaintext to disk.
   - Decrypt on block read
   - =ENCRYPTED-BLOCK-STORE= wrapper for any backend
 
-** P3 — Multi-threaded read serving [0/3]
+** P3 - Multi-threaded read serving [0/3]
 Biggest performance win available.  The persistent/immutable data
 model means multiple threads can read from the same B-tree with zero
-contention — no locks needed because data never changes.
+contention - no locks needed because data never changes.
 
 - [ ] Thread-per-connection for wire server
   - Spawn a thread per accepted connection (or use a thread pool)
@@ -299,7 +299,7 @@ contention — no locks needed because data never changes.
   - Tune =dynamic-space-size= and GC trigger thresholds
   - Consider =genctx= generation context for reduced pause times
 
-** P4 — WAL compaction / checkpointing [2/2] - COMPLETE
+** P4 - WAL compaction / checkpointing [2/2] - COMPLETE
 The WAL grows forever.  After millions of transactions, startup (WAL
 replay) becomes slow.  Need periodic checkpointing.
 
@@ -317,7 +317,7 @@ replay) becomes slow.  Need periodic checkpointing.
   - =CHECKPOINT-AND-TRUNCATE= combines both in one call
   - Next tx-id preserved across truncation
 
-** P5 — Connection pooling + operational improvements [0/3]
+** P5 - Connection pooling + operational improvements [0/3]
 - [ ] Connection pooling for wire clients
   - Pool of persistent connections per peer
   - Avoid per-query connect/disconnect overhead

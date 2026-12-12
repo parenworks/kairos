@@ -58,3 +58,18 @@ via the `github-parenworks` SSH alias. Owner: Glenn. AGPL-3.0.
 - Group commit landed (P1): see TODO.org. 746 checks green. The
   group path also fixed a latent stale-view bug (the transactor db
   slot now republishes per transaction under both paths).
+
+## Known constraint: bordeaux-threads has no condition broadcast
+
+The installed bordeaux-threads (v0.9.4) condition variables offer
+only CONDITION-NOTIFY (wake one) and CONDITION-WAIT. Group commit
+works around it: one notify per completed pending, issued under the
+batch lock, which wakes distinct waiters. Fine for per-transaction
+completions (notifies scale linearly with commits).
+
+Avoid designs that NEED wake-all semantics (worker shutdown, global
+invalidation) or use wake-chaining / generation counters carefully.
+Escape hatch: SBCL's native sb-thread HAS condition-broadcast, and
+kairos already depends on SBCL in the storage layer (sb-posix fsync),
+so swapping the concurrency layer is a contained refactor if it ever
+becomes necessary.

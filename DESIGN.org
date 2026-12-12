@@ -15,7 +15,7 @@ The goal is a database that:
 - Treats all data as immutable EAV tuples (entity, attribute, value).
 - Supports time travel: any past state can be queried without copying.
 - Uses Datalog as its query language, not SQL.
-- Is written entirely in Common Lisp — no foreign database dependency.
+- Is written entirely in Common Lisp - no foreign database dependency.
 - Leverages CL's interactive development for schema evolution and
   debugging.
 
@@ -35,7 +35,7 @@ FROM datoms e
 WHERE e.attribute = 'person/email';
 #+end_src
 
-Joins get ugly fast — "find people who work at a company in London":
+Joins get ugly fast - "find people who work at a company in London":
 
 #+begin_src sql
 SELECT p.entity, p.value
@@ -55,7 +55,7 @@ WHERE p.attribute = 'person/employer'
            (:company/city "London")))
 #+end_src
 
-This is not just shorter — it is the natural shape of the data.  EAV
+This is not just shorter - it is the natural shape of the data.  EAV
 is a graph of triples; Datalog is logic programming over relations;
 they were made for each other.
 
@@ -92,7 +92,7 @@ database dependency.
   redefine classes while keeping state, inspect live indexes in the
   REPL.
 - *Conditions/restarts* :: transaction conflict resolution can expose
-  restarts to the application — a uniquely CL-shaped feature.
+  restarts to the application - a uniquely CL-shaped feature.
 - *Performance* :: SBCL with type declarations and
   =(optimize (speed 3) (safety 0))= is competitive with JVM for tight
   loops on datoms.
@@ -177,7 +177,7 @@ describing:
 - History retention (whether past values are kept)
 
 Schemas are mutable within a transactor session but immutable once
-committed — a committed schema becomes part of the database's history
+committed - a committed schema becomes part of the database's history
 and can be queried as-of any transaction.
 
 ** Storage layer
@@ -222,7 +222,7 @@ each transaction into the indexes, and then begins appending.
 *** Persistent B-trees
 
 The persistent B-tree organizes segments into a searchable tree.
-Each insert produces a new root, leaving the previous tree intact —
+Each insert produces a new root, leaving the previous tree intact  - 
 this is what enables as-of queries without copying data.
 
 ** Indexes
@@ -414,8 +414,8 @@ intervention.
 
 * Time travel
 
-Because data is never mutated — only asserted or retracted in
-transactions — every past state of the database is recoverable.
+Because data is never mutated - only asserted or retracted in
+transactions - every past state of the database is recoverable.
 
 - =DB-AS-OF tx-id= :: view pinned to a past transaction.
 - =DB-SINCE tx-id= :: view containing only changes after a transaction.

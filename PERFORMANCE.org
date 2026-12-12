@@ -30,7 +30,7 @@ Linux x86-64, no WAL persistence --- pure in-memory operation).
 
 ** Read latency: how fast is a single lookup?
 
-#+CAPTION: Latency by query pattern (10,000 entities). Log scale — each gridline is 10×. The first two bars are in microseconds; the rest are in milliseconds.
+#+CAPTION: Latency by query pattern (10,000 entities). Log scale - each gridline is 10×. The first two bars are in microseconds; the rest are in milliseconds.
 [[file:docs/charts/pattern-latency.png]]
 
 | Query pattern                | p50     | p95     | p99     | What it does                          |
@@ -581,7 +581,7 @@ file.  The cost is proportional to the number of datoms:
 Checkpoint creation is O(n) in the number of datoms.  The dominant
 cost is =ENCODE-DATOM= for each datom and the =WRITE-SEQUENCE= I/O.
 The checkpoint is written to a single file with no fsync (the
-checkpoint is not a durability primitive — the WAL is).
+checkpoint is not a durability primitive - the WAL is).
 
 ** WAL truncation cost
 
@@ -610,7 +610,7 @@ The main benefit of checkpointing is faster startup:
 
 Checkpoint recovery is O(checkpoint-size + post-checkpoint-WAL).
 Full WAL replay is O(total-WAL).  As the database accumulates
-transactions, the gap widens — checkpoint recovery stays bounded
+transactions, the gap widens - checkpoint recovery stays bounded
 while full replay grows linearly.
 
 ** Automatic rotation

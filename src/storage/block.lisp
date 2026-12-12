@@ -99,7 +99,7 @@ returned unchanged - PUT is idempotent."))
    "Store DATA in STORE under the given BLOCK-ID.
 This is used by ENCRYPTED-BLOCK-STORE to store ciphertext under a
 plaintext-derived block-id.  The default implementation computes
-the block-id from DATA and stores it, ignoring BLOCK-ID — subclasses
+the block-id from DATA and stores it, ignoring BLOCK-ID - subclasses
 that need to support external block-ids should override this.")
   (:method ((store block-store) block-id data)
     (block-store-put store data)))

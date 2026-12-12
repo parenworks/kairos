@@ -137,7 +137,7 @@ The =make-encrypted-block-store= wrapper transparently encrypts any block store 
    (kairos/storage/block:make-file-block-store :path "/data/mydb/blocks/")
    *key*))
 
-;; Use it like a normal block store — encryption is transparent
+;; Use it like a normal block store - encryption is transparent
 (kairos/storage/block:block-store-put *store* #(1 2 3 4))
 ;; => block-id (computed on plaintext, so same ID as unencrypted)
 
