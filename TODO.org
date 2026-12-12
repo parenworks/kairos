@@ -487,11 +487,25 @@ Datalog is the much later, ambitious variant.
 
 **Phase 11 P4 results: 805 checks, 0 fail.**
 
-** P5: operational polish (was Phase 10 P5)
+** P5: operational polish (was Phase 10 P5) [DONE]
 
-- [ ] Connection pooling for wire clients
-- [ ] Query result caching keyed by (query-form, basis-tx-id)
-- [ ] Metrics export, slow-query logging, health check
+- [X] Connection pooling for wire clients (KAIROS/POOL): bounded,
+      factory-driven, live-checked; dead connections are dropped on
+      return, callers beyond capacity get a fresh unpooled connection
+      (fail fast, never queue); WITH-POOLED returns on normal and
+      error exits
+- [X] Query result caching (wire server, SERVE-QUERY): an equal hash
+      keyed by (query-form . basis-tx-id); a transaction moving the
+      basis clears the generation wholesale, so no entry can outlive
+      the basis it was computed against; a full cache clears the same
+      way. :RESULT-CACHE-CAPACITY 0 disables it
+- [X] Monitoring (KAIROS/METRICS, always on per server): query,
+      transact (with datom counts), and connection counters; cache
+      hits/misses with the hit rate; mean query time; a bounded
+      slow-query log (duration + form) with a configurable threshold
+      (default 0.1 s); METRICS-SNAPSHOT takes a consistent copy
+
+**Phase 11 P5 results: 843 checks, 0 fail.**
 
 ** P6: API ergonomics
 

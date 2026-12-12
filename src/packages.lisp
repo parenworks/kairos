@@ -221,6 +221,9 @@ overhead for bulk operations like segment building and WAL replay."))
            #:stop-server
            #:accept-and-handle
            #:wire-server-running-p
+           #:wire-server-metrics
+           #:wire-server-result-cache
+           #:wire-server-result-cache-capacity
            #:wire-server-tls
            #:wire-server-auth-provider
            #:wire-client
@@ -249,6 +252,41 @@ Security: When :tls is configured, connections are encrypted with
 cl+ssl.  When :auth-provider is set, clients must authenticate before
 performing any operation.  Authorization is role-based (:admin,
 :read-write, :read-only)."))
+
+(defpackage #:kairos/metrics
+  (:use #:cl)
+  (:export #:metrics
+           #:make-metrics
+           #:record-query
+           #:record-cache-hit
+           #:record-cache-miss
+           #:record-transact
+           #:record-connection
+           #:metrics-snapshot
+           #:metrics-slow-queries
+           #:metrics-query-count
+           #:metrics-cache-hit-count
+           #:metrics-cache-miss-count
+           #:metrics-transact-count
+           #:now-seconds)
+  (:documentation
+   "Operational metrics: counters, a slow-query log, and consistent
+snapshots. Cheap by design: lock-protected fixnum bumps plus a
+bounded ring of recent slow queries with durations, forms, and
+timestamps."))
+
+(defpackage #:kairos/pool
+  (:use #:cl)
+  (:export #:pool
+           #:make-pool
+           #:borrow-connection
+           #:return-connection
+           #:with-pooled
+           #:pool-idle)
+  (:documentation
+   "A bounded connection pool over a factory function: create on
+demand, reuse returned connections, drop dead ones. Callers beyond
+capacity get a fresh unpooled connection: fail fast, never queue."))
 
 (defpackage #:kairos/export
   (:use #:cl)

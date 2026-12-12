@@ -119,7 +119,20 @@ HANDLERS registries.  Never held while joining a thread.")
 handler thread registers its socket on start and removes it on exit.")
    (handlers :accessor wire-server-handlers :initform nil
              :documentation "Live connection-handler threads.  A
-handler registers itself on start and removes itself on exit."))
+handler registers itself on start and removes itself on exit.")
+   (result-cache :accessor wire-server-result-cache :initform nil
+     :documentation "The query result cache: an equal hash of
+(query-form . tx-id) to result rows, cleared whenever the basis
+tx-id moves. Enabled by :RESULT-CACHE-CAPACITY > 0 (default 256).")
+   (result-cache-capacity :initarg :result-cache-capacity
+     :reader wire-server-result-cache-capacity :initform 256
+     :documentation "The result cache entry bound; a full cache is
+cleared wholesale (the tx-id generation clear is the real
+invalidation).")
+   (metrics :initarg :metrics :reader wire-server-metrics
+     :initform (kairos/metrics:make-metrics)
+     :documentation "Operational counters and the slow-query log for
+this server."))
   (:documentation
    "A wire protocol server that exposes a transactor over TCP.
 Remote peers can connect to submit transactions, execute queries, and
@@ -137,7 +150,10 @@ When TLS is configured, connections are encrypted.  When an auth
 provider is configured, clients must authenticate before performing
 any operation."))
 
-(defun make-wire-server (transactor &key schema rules host port tls auth-provider)
+(defun make-wire-server (transactor &key schema rules host port tls
+                                         auth-provider
+                                         (result-cache-capacity 256)
+                                         metrics)
   "Create a WIRE-SERVER backed by TRANSACTOR.
 SCHEMA is used for query compilation.  RULES is the rule database.
 HOST and PORT specify the bind address (defaults: 127.0.0.1:4242).
@@ -152,7 +168,9 @@ When either is NIL, the corresponding security feature is disabled."
                  :host (or host *default-host*)
                  :port (or port *default-port*)
                  :tls tls
-                 :auth-provider auth-provider))
+                 :auth-provider auth-provider
+                 :result-cache-capacity result-cache-capacity
+                 :metrics (or metrics (kairos/metrics:make-metrics))))
 
 (defun start-server (server)
   "Start the wire SERVER listening on its configured host:port.
@@ -174,6 +192,9 @@ returning, and the server can be started again afterwards."
           (wire-server-running-p server) t
           (wire-server-connections server) nil
           (wire-server-handlers server) nil
+          (wire-server-result-cache server)
+          (when (plusp (wire-server-result-cache-capacity server))
+            (make-hash-table :test 'equal))
           (wire-server-acceptor server)
           (bt:make-thread (lambda () (accept-loop server))
                           :name "kairos-wire-acceptor"))
@@ -185,6 +206,7 @@ Registers the connection and this thread, serves the client, and
 always deregisters and closes.  A connection accepted in the instant
 the server stops exits here rather than serving."
   (let ((thread (bt:current-thread)))
+    (kairos/metrics:record-connection (wire-server-metrics server))
     (bt:with-lock-held ((wire-server-conn-lock server))
       (push client (wire-server-connections server))
       (push thread (wire-server-handlers server)))
@@ -368,6 +390,53 @@ Returns the authenticated role on success, NIL on failure."
     (error (e)
       (list :ok nil :error (princ-to-string e)))))
 
+(defun serve-query (server tx query-form schema)
+  "Answer one :query through the result cache and the metrics.
+
+The cache is keyed by (query-form . basis-tx-id) in an equal hash:
+identical queries on an unchanged basis return the stored rows, and a
+new transaction clears the whole table (the generation invalidation:
+no entry can outlive the basis it was computed against). Cache hits
+and misses are counted; every execution is timed and slow queries
+land in the slow-query log."
+  (let* ((cache (wire-server-result-cache server))
+         (metrics (wire-server-metrics server))
+         (db (kairos/transactor:transactor-db tx))
+         (tx-id (kairos/transactor:basis-tx-id db)))
+    (or (and cache
+              (bt:with-lock-held ((wire-server-conn-lock server))
+                (let ((key (cons query-form tx-id)))
+                  ;; A moved basis clears the generation wholesale.
+                  (when (and (plusp (hash-table-count cache))
+                             (not (eq (gethash :cache-tx-id cache) tx-id)))
+                    (clrhash cache)
+                    (setf (gethash :cache-tx-id cache) tx-id))
+                  (let ((hit (gethash key cache)))
+                    (if hit
+                        (progn (kairos/metrics:record-cache-hit metrics)
+                               hit)
+                        (progn (kairos/metrics:record-cache-miss metrics)
+                               nil))))))
+        (let ((start (kairos/metrics:now-seconds))
+              (result (kairos/query/executor:execute-query
+                        query-form
+                        :db db
+                        :rules (wire-server-rules server)
+                        :schema schema)))
+          (kairos/metrics:record-query metrics
+                                        (- (kairos/metrics:now-seconds)
+                                           start)
+                                        query-form)
+          (when cache
+            (bt:with-lock-held ((wire-server-conn-lock server))
+              (setf (gethash :cache-tx-id cache) tx-id)
+              (when (>= (hash-table-count cache)
+                        (wire-server-result-cache-capacity server))
+                (clrhash cache)
+                (setf (gethash :cache-tx-id cache) tx-id))
+              (setf (gethash (cons query-form tx-id) cache) result)))
+          result))))
+
 (defun dispatch-op (server op data)
   "Dispatch operation OP with DATA on SERVER.  Returns the result."
   (let ((tx (wire-server-transactor server))
@@ -377,14 +446,12 @@ Returns the authenticated role on success, NIL on failure."
        :pong)
       (:transact
        (let ((datoms (mapcar #'kairos/datom:decode-datom data)))
+         (kairos/metrics:record-transact (wire-server-metrics server)
+                                         (length datoms))
          (kairos/transactor:transact tx datoms)
          (kairos/transactor:db-basis tx)))
       (:query
-       (kairos/query/executor:execute-query
-        data
-        :db (kairos/transactor:transactor-db tx)
-        :rules (wire-server-rules server)
-        :schema schema))
+       (serve-query server tx data schema))
       (:sync
        (kairos/transactor:db-basis tx))
       (:db-as-of

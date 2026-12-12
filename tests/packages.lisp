@@ -158,6 +158,19 @@ authentication, and authorization."))
         #:kairos/storage/wal)
   (:documentation "Unit tests for WAL checkpointing and truncation."))
 
+(defpackage #:kairos/tests/ops
+  (:use #:cl #:fiveam
+        #:kairos/wire
+        #:kairos/transactor
+        #:kairos/datom
+        #:kairos/schema
+        #:kairos/metrics
+        #:kairos/pool)
+  (:shadowing-import-from #:kairos/transactor
+                          #:transact #:db #:db-as-of #:db-since
+                          #:db-history #:db-basis #:with-transaction)
+  (:documentation "Tests for Phase 11 P5: pool, result cache, metrics."))
+
 (defpackage #:kairos/tests/export
   (:use #:cl #:fiveam
         #:kairos/export
