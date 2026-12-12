@@ -314,6 +314,19 @@ Kairos is feature-complete through Phase 10 P4 (security hardening +
 WAL checkpointing) with 871 passing tests.  See =TODO.org= for the
 full task list and progress.
 
+* Acknowledgments
+
+Kairos's storage layer stands on ideas laid out in /Database
+Internals: A Deep Dive into How Distributed Data Systems Work/ by
+Alex Petrov (O'Reilly, 2019). The B-tree page layout, the
+page/segment split between in-memory and on-disk structures, the
+content-addressed block store, and the upcoming paged-segment work
+(segments loaded on demand through a bounded cache, in the spirit of
+the buffer pool) all follow the book's treatment of storage engines.
+Our thanks to Alex Petrov for the rare book that explains not just
+what databases do but why they do it that way; it has been a
+companion and an inspiration throughout this project.
+
 * License
 
 AGPL-3.0-or-later.
