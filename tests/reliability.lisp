@@ -106,3 +106,38 @@
         (is (= 1 (basis-tx-id first)))
         (is (= 2 (db-basis tx)))
         (is (equal '(2 1) reports))))))
+
+(test optimized-and-unoptimized-ranges-agree
+  (let* ((tx (make-transactor :schema (project-schema)))
+         (view (transact tx (loop for n from 21 to 25
+                                  collect (make-datom n :task/priority n)))))
+    (dolist (predicates '(((<= 23 ?v)) ((> 23 ?v)) ((< 23 ?v)) ((>= 23 ?v))
+                          ((>= ?v 22) (<= ?v 24)) ((<= ?v 24) (>= ?v 22))
+                          ((>= ?v 24) (<= ?v 22)) ((= ?v 24) (< ?v 24))
+                          ((< 21 ?v) (<= ?v 23) (>= ?v 23))))
+      (let* ((query `(q :select (?v) :where ((?e :task/priority ?v) ,@predicates)))
+             (plain (kairos/query/compiler:compile-query (kairos/query/parser:parse-query query))))
+        (is (equal (kairos/query/executor:execute-plan plain :db view)
+                   (kairos/query/executor:execute-query query :db view)))))
+    (let ((plan (kairos/query/executor:explain-query
+                 '(q :select (?v) :where ((?e :task/priority ?v) (>= ?v 23))) :db view)))
+      (is (= 4 (length (kairos/query/executor:execute-plan
+                        plan :db (transact tx (list (make-datom 9 :task/priority 99))))))))))
+
+(test retention-preserves-the-entire-retained-window
+  (let ((tx (make-transactor :schema (project-schema))))
+    (transact tx (list (task 1 "Alpha") (task 2 "Original")))
+    (transact tx (list (task 2 "Other")))
+    (transact tx (list (task 1 "Beta")))
+    (transact tx (list (task 1 "Gamma") (make-datom 2 :task/name "Other" 0 nil)))
+    (let* ((base (transactor-full-db tx))
+           (trimmed (kairos/excision:excise-history-before base 2)))
+      (is (= 4 (basis-tx-id trimmed)))
+      (is (null (view-scan-datoms (db-as-of trimmed 1))))
+      (loop for id from 2 to 4 do
+        (is (equal (mapcar #'datom-v (view-scan-datoms (db-as-of base id)))
+                   (mapcar #'datom-v (view-scan-datoms (db-as-of trimmed id))))))
+      (is (equal '(1) (fulltext-search (db-as-of trimmed 3) "beta")))
+      (is (equal '(2) (mapcar #'datom-e (view-lookup-value (db-as-of trimmed 2)
+                                                            :task/name "Other"))))
+      (signals error (kairos/excision:excise-history-before base 5)))))

@@ -66,7 +66,7 @@
      (:file "metrics"      :depends-on ("packages"))
      (:file "pool"         :depends-on ("packages"))
      (:file "paging"       :depends-on ("transactor" "storage" "datom"))
-     (:file "excision"     :depends-on ("transactor" "datom" "schema"))
+     (:file "excision"     :depends-on ("transactor" "checkpoint"))
      (:file "blob"         :depends-on ("storage" "transactor" "peer" "schema"))))))
 
 (asdf:defsystem #:kairos/tests

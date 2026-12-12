@@ -354,6 +354,7 @@ then replays the WAL to rebuild indexes."))
            #:truncate-wal
            #:checkpoint-and-truncate
            #:recover-from-checkpoint
+           #:build-basis-from-datoms
            #:make-transactor-with-checkpoint
            #:maybe-rotate-wal
            #:wal-size

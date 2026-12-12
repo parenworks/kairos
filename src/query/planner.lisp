@@ -96,14 +96,21 @@ range). Numeric only: string ranges have no meaningful width."
   (let* ((range (attribute-range *stats* attr))
          (min (and range (car range)))
          (max (and range (cdr range))))
-    (when (and (numberp min) (numberp max)
-               (kairos/query/compiler:op-scan-v-min op)
-               (kairos/query/compiler:op-scan-v-max op)
-               (> max min))
-      (let ((lo (kairos/query/compiler:op-scan-v-min op))
-            (hi (kairos/query/compiler:op-scan-v-max op)))
+    (when (and (numberp min) (numberp max) (> max min))
+      (let ((lo (or (kairos/query/compiler:op-scan-v-min op) min))
+            (hi (or (kairos/query/compiler:op-scan-v-max op) max)))
         (when (and (numberp lo) (numberp hi))
           (clamp-selectivity (/ (- hi lo) (- max min))))))))
+
+(defun numeric-comparison (predicate)
+  "Normalize binary comparisons. String EQUALP differs from AVET ordering."
+  (when (= 3 (length predicate))
+    (destructuring-bind (op a b) predicate
+      (when (member op '(= < > <= >=))
+        (cond ((and (kairos/query/parser:variable-p a) (realp b))
+               (values a b op))
+              ((and (kairos/query/parser:variable-p b) (realp a))
+               (values b a (ecase op (< '>) (> '<) (<= '>=) (>= '<=) (= '=)))))))))
 
 (defun estimate-filter-selectivity (predicate input stats)
   "Estimate the fraction of rows a comparison PREDICATE keeps, given
@@ -114,31 +121,17 @@ without them, 0.5 (the classic default).
 PREDICATE is (op var constant) or (op constant var); the variable
 must be bound as the value of some scan with a constant attribute
 for the statistics to apply."
-  (flet ((var-and-const (args)
-           (let ((a (first args)) (b (second args)))
-             (cond ((and (kairos/query/parser:variable-p a)
-                         (not (kairos/query/parser:variable-p b)))
-                    (values a b))
-                   ((and (kairos/query/parser:variable-p b)
-                         (not (kairos/query/parser:variable-p a)))
-                    (values b a))
-                   (t (values nil nil))))))
-    (multiple-value-bind (var const)
-        (var-and-const (rest predicate))
-      (let ((attr (and var (find-value-attribute input var))))
-        (if (and var attr (numberp const))
-            (let* ((range (attribute-range stats attr))
-                   (min (and range (car range)))
-                   (max (and range (cdr range))))
-              (if (and (numberp min) (numberp max) (> max min))
-                  (case (first predicate)
-                    ((> >=) (clamp-selectivity (/ (- max const) (- max min))))
-                    ((< <=) (clamp-selectivity (/ (- const min) (- max min))))
-                    ((=)    (clamp-selectivity
-                             (/ 1 (max 1 (attribute-cardinality stats attr)))))
-                    (otherwise 0.5))
-                  0.5))
-            0.5)))))
+  (multiple-value-bind (var const op) (numeric-comparison predicate)
+    (let* ((attr (and var (find-value-attribute input var)))
+           (range (and attr (attribute-range stats attr)))
+           (min (car range))
+           (max (cdr range)))
+      (if (and (realp min) (realp max) (> max min))
+          (ecase op
+            ((> >=) (clamp-selectivity (/ (- max const) (- max min))))
+            ((< <=) (clamp-selectivity (/ (- const min) (- max min))))
+            (= (clamp-selectivity (/ 1 (max 1 (attribute-cardinality stats attr))))))
+          0.5))))
 
 (defun find-value-attribute (op var)
   "The constant attribute of the scan in OP's tree that binds VAR as
@@ -326,31 +319,19 @@ AVET range constrains attribute and value, not entity."
 the filter is fully subsumed (the comparison is =, <= or >= and the
 scan was narrowed), :NARROWED when the scan was narrowed but the
 filter must stay (strict < or >), and NIL when nothing applied."
-  (flet ((var-and-const (args)
-           (let ((a (first args)) (b (second args)))
-             (cond ((and (kairos/query/parser:variable-p a)
-                         (not (kairos/query/parser:variable-p b)))
-                    (values a b))
-                   ((and (kairos/query/parser:variable-p b)
-                         (not (kairos/query/parser:variable-p a)))
-                    (values b a))
-                   (t (values nil nil))))))
-    (multiple-value-bind (var const)
-        (var-and-const (rest predicate))
-      (when (and var (member (first predicate) '(= < > <= >=)))
-        (let ((scan (find-pushable-scan input var)))
-          (when scan
-            (let ((op (first predicate))
-                  (attr (kairos/query/compiler:op-scan-attribute scan)))
-              ;; The unbounded side of a one-sided range comes from the
-              ;; attribute's statistics: the min/max of values present.
-              (multiple-value-bind (lo hi exact-p)
-                  (predicate-bounds op const attr)
-                (when (and lo hi)
-                  (setf (kairos/query/compiler:op-scan-index-type scan) :avet
-                        (kairos/query/compiler:op-scan-v-min scan) lo
-                        (kairos/query/compiler:op-scan-v-max scan) hi)
-                  (if exact-p :pushed :narrowed))))))))))
+  (multiple-value-bind (var const op) (numeric-comparison predicate)
+    (let ((scan (and var (find-pushable-scan input var))))
+      (when scan
+        ;; Statistics estimate cost, never correctness. A reusable plan
+        ;; must include new values outside today's extrema.
+        (setf (kairos/query/compiler:op-scan-index-type scan) :avet)
+        (when (member op '(= > >=))
+          (setf (kairos/query/compiler:op-scan-v-min scan)
+                (max const (or (kairos/query/compiler:op-scan-v-min scan) const))))
+        (when (member op '(= < <=))
+          (setf (kairos/query/compiler:op-scan-v-max scan)
+                (min const (or (kairos/query/compiler:op-scan-v-max scan) const))))
+        (if (member op '(< >)) :narrowed :pushed)))))
 
 (defun find-pushable-scan (op var)
   "The first scan in OP's tree that binds VAR as its value with a
@@ -371,36 +352,6 @@ value, so the entity must stay free and the attribute must be known."
               (kairos/query/compiler:op-join-right op) var)))
         (t (let ((input (wrapper-input op)))
              (and input (find-pushable-scan input var))))))
-
-(defun predicate-bounds (op const attr)
-  "The inclusive [LO, HI] scan bounds for the comparison (OP CONST) on
-ATTR, and whether the comparison is exactly the range (EXACT-P).
-The unbounded side of a one-sided comparison uses the attribute's
-statistical min/max: the extremes of the values present. Returns NIL
-bounds when the statistics are missing or of the wrong type."
-  (let ((range (attribute-range *stats* attr)))
-    (let ((min (and range (car range)))
-          (max (and range (cdr range))))
-    (case op
-      ;; Equality: an exact point range.
-      ((=) (values const const t))
-      ;; Bounded above: the low side is the statistical min.
-      ((< <=)
-       (if (and (bound-comparable-p min const))
-           (values min const (eq op '<=))
-           (values nil nil nil)))
-      ;; Bounded below: the high side is the statistical max.
-      ((> >=)
-       (if (and (bound-comparable-p max const))
-           (values const max (eq op '>=))
-           (values nil nil nil)))
-      (otherwise (values nil nil nil))))))
-
-(defun bound-comparable-p (bound const)
-  "Whether BOUND (a statistical extreme) and CONST (the predicate's
-constant) can serve as range bounds together: same comparable type."
-  (or (and (numberp bound) (numberp const))
-      (and (stringp bound) (stringp const))))
 
 (defun plan-cost (plan stats)
   "Estimate the total cost of executing PLAN as a sum of per-operation

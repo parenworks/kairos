@@ -227,7 +227,7 @@ Each binding row is an alist of (var . value)."
 (defun scan-index (db index-type e a v &optional (v-min nil) (v-max nil))
   "Scan the appropriate index of DB for datoms matching (e a v).
 Constants are used directly; variables match anything. V-MIN and
-V-MAX, when both given, narrow an AVET scan to the inclusive value
+V-MAX, when given, narrow an AVET scan to the inclusive value
 range [V-MIN, V-MAX] (the predicate-pushdown path)."
   (let ((e-const (if (kairos/query/parser:variable-p e) nil e))
         (a-const (if (kairos/query/parser:variable-p a) nil a))
@@ -253,8 +253,9 @@ range [V-MIN, V-MAX] (the predicate-pushdown path)."
       (:avet
        (cond
          ;; Predicate pushdown: the narrowed value range.
-         ((and a-const v-min v-max)
-          (kairos/transactor:view-range-avet db a-const v-min v-max))
+         ((and a-const (or v-min v-max))
+          (unless (and v-min v-max (> v-min v-max))
+            (kairos/transactor:view-range-avet db a-const v-min (or v-max t))))
          (a-const
           (if v-const
               (kairos/transactor:view-lookup-value db a-const v-const)

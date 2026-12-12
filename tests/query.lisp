@@ -620,8 +620,7 @@ correctly."
 
 (test predicate-pushdown-rewrites-scan
   "A comparison on a scan's value variable rewrites the scan to an
-AVET range with bounds from the statistics: (> ?age 28) over ages
-25..35 narrows the scan to [28, 35] and keeps the strict filter."
+AVET range: (> ?age 28) sets only the lower bound and keeps the strict filter."
   (let* ((tx (make-test-db))
          (db (kairos/transactor:transactor-db tx))
          (stats (kairos/query/executor:stats-from-db db))
@@ -639,7 +638,7 @@ AVET range with bounds from the statistics: (> ?age 28) over ages
       (is-true scan)
       (is (eq :avet (kairos/query/compiler:op-scan-index-type scan)))
       (is (= 28 (kairos/query/compiler:op-scan-v-min scan)))
-      (is (= 35 (kairos/query/compiler:op-scan-v-max scan))))))
+      (is (null (kairos/query/compiler:op-scan-v-max scan))))))
 
 (test predicate-pushdown-drops-nonstrict-filter
   "A non-strict comparison (<=) is exactly its inclusive range: the
@@ -657,7 +656,7 @@ filter disappears and the scan alone answers."
     ;; No filter remains: the scan answers exactly.
     (let ((scan (descend-input (descend-input ops))))
       (is (kairos/query/compiler:op-scan-p scan))
-      (is (= 25 (kairos/query/compiler:op-scan-v-min scan)))
+      (is (null (kairos/query/compiler:op-scan-v-min scan)))
       (is (= 30 (kairos/query/compiler:op-scan-v-max scan))))))
 
 (test predicate-pushdown-query-results
