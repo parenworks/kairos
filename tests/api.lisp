@@ -337,3 +337,114 @@
       (mapc #'bt:join-thread threads))
     ;; All reads should have completed without errors
     (is-true t)))
+
+;; ── Time-travel and transaction-visibility tests ──
+
+(defun make-view-test-schema ()
+  "Schema for view tests: people with a single-valued name."
+  (kairos/schema:make-schema
+   (make-instance 'kairos/schema:attribute
+                  :name :person/name :type kairos/schema:+type-string+
+                  :cardinality kairos/schema:+card-one+)))
+
+(defmacro with-view-test-db ((path) &body body)
+  "Run BODY with a fresh connected database using the view test schema."
+  `(let ((schema (make-view-test-schema)))
+     (unwind-protect
+          (progn
+            (kairos/api:connect ,path :schema schema)
+            ,@body)
+       (kairos/api:disconnect))))
+
+(defun name-rows (query-result)
+  "Extract the ?N values from query result rows as a sorted list."
+  (sort (mapcar (lambda (row) (cdr (assoc '?n row))) query-result)
+        #'string<))
+
+(test with-transaction-syncs-peer
+  "WITH-TRANSACTION commits are visible to Q immediately (the peer
+basis is synchronized after commit, not left stale)."
+  (with-view-test-db ("/tmp/test-api-with-tx-sync")
+    (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice")))
+    (kairos/api:with-transaction ()
+      (kairos/api:tx-retract 1 :person/name "Alice")
+      (kairos/api:tx-assert 1 :person/name "Alice Cooper"))
+    (is (equal '("Alice Cooper")
+               (name-rows (kairos/api:q :select (?n)
+                                        :where ((?p :person/name ?n))))))))
+
+(test tx-helpers-exported
+  "KAIROS:TX-ASSERT and KAIROS:TX-RETRACT are exported from the
+public package and commit through WITH-TRANSACTION."
+  (is (fboundp 'kairos:tx-assert))
+  (is (fboundp 'kairos:tx-retract))
+  (with-view-test-db ("/tmp/test-api-tx-helpers")
+    (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice")))
+    (kairos:with-transaction ()
+      (kairos:tx-retract 1 :person/name "Alice")
+      (kairos:tx-assert 1 :person/name "Bob"))
+    (is (equal '("Bob")
+               (name-rows (kairos/api:q :select (?n)
+                                        :where ((?p :person/name ?n))))))))
+
+(test q-as-of-view
+  ":IN (:AS-OF TX-ID) queries the database as of a past transaction."
+  (with-view-test-db ("/tmp/test-api-q-as-of")
+    (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice")))
+    (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice" 0 nil)
+                                (kairos/datom:make-datom 1 :person/name "Alice Cooper")))
+    (is (equal '("Alice")
+               (name-rows (kairos/api:q :select (?n)
+                                       :where ((?p :person/name ?n))
+                                       :in (:as-of 1)))))
+    (is (equal '("Alice Cooper")
+               (name-rows (kairos/api:q :select (?n)
+                                       :where ((?p :person/name ?n))))))))
+
+(test q-as-of-with-runtime-value
+  ":AS-OF accepts a runtime-computed transaction id."
+  (with-view-test-db ("/tmp/test-api-q-as-of-runtime")
+    (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice")))
+    (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice" 0 nil)
+                                (kairos/datom:make-datom 1 :person/name "Alice Cooper")))
+    (let ((tx-id 1))
+      (is (equal '("Alice")
+                 (name-rows (kairos/api:q :select (?n)
+                                         :where ((?p :person/name ?n))
+                                         :in (:as-of tx-id))))))))
+
+(test q-since-view
+  ":IN (:SINCE TX-ID) sees only datoms asserted after a transaction."
+  (with-view-test-db ("/tmp/test-api-q-since")
+    (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice")))
+    (kairos/api:transact (list (kairos/datom:make-datom 2 :person/name "Bob")))
+    (is (equal '("Bob")
+               (name-rows (kairos/api:q :select (?n)
+                                       :where ((?p :person/name ?n))
+                                       :in (:since 1)))))))
+
+(test q-history-view
+  ":IN (:HISTORY T) includes retracted values alongside current ones."
+  (with-view-test-db ("/tmp/test-api-q-history")
+    (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice")))
+    (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice" 0 nil)
+                                (kairos/datom:make-datom 1 :person/name "Alice Cooper")))
+    (is (equal '("Alice" "Alice Cooper")
+               (name-rows (kairos/api:q :select (?n)
+                                       :where ((?p :person/name ?n))
+                                       :in (:history t)))))))
+
+(test q-rejects-unknown-in-option
+  "An unsupported :IN option is a compile-time error, not a silently
+ignored one that returns wrong answers."
+  (signals error
+    (macroexpand-1 '(kairos/api:q :select (?n)
+                                  :where ((?p :person/name ?n))
+                                  :in (:bogus 1)))))
+
+(test q-rejects-multiple-view-options
+  "Combining two view options in one query is an error."
+  (signals error
+    (macroexpand-1 '(kairos/api:q :select (?n)
+                                  :where ((?p :person/name ?n))
+                                  :in (:as-of 1 :history t)))))

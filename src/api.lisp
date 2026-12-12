@@ -50,28 +50,96 @@ Uses the current *TRANSACTOR*.  Returns the new database basis."
       (kairos/peer:peer-sync *peer*))
     result))
 
+(defun split-view-options (args)
+  "Split the Q argument property list ARGS into three values: the
+property list with view options removed from its :in list, the view
+option keyword (:AS-OF, :SINCE, or :HISTORY, or NIL), and the view
+option's value form.
+
+The :in list may mix input variables with at most one view option
+written as a keyword/value pair. Any other keyword in :in signals an
+error here, at macroexpansion time, so an unsupported :in form fails
+loudly at compile time instead of silently returning wrong answers at
+runtime."
+  (labels ((remove-in-pair (plist pos)
+             "Copy of PLIST with the key/value pair at position POS removed."
+             (if (zerop pos)
+                 (cddr plist)
+                 (let ((copy (copy-list plist)))
+                   (rplacd (nthcdr (1- pos) copy) (nthcdr (+ pos 2) copy))
+                   copy))))
+    (let ((pos (position :in args)))
+      (if (null pos)
+          (values args nil nil)
+          (let ((in-list (nth (1+ pos) args))
+                (vars '())
+                (view-kind nil)
+                (view-value nil))
+            (loop with rest = in-list
+                  while rest
+                  for item = (pop rest)
+                  do (cond
+                       ((eq item :history)
+                        (when view-kind
+                          (error "Q: at most one view option per query, got ~S and :history"
+                                 view-kind))
+                        (unless rest
+                          (error "Q: :history needs a value, e.g. (:history t)"))
+                        (setf view-kind :history
+                              view-value (pop rest)))
+                       ((or (eq item :as-of) (eq item :since))
+                        (when view-kind
+                          (error "Q: at most one view option per query, got ~S and ~S"
+                                 view-kind item))
+                        (unless rest
+                          (error "Q: ~S needs a transaction id, e.g. (:~A 5)"
+                                 item item))
+                        (setf view-kind item
+                              view-value (pop rest)))
+                       ((keywordp item)
+                        (error "Q: unsupported :in option ~S (expected :as-of, :since, or :history)"
+                               item))
+                       (t (push item vars))))
+            (if vars
+                (let ((copy (copy-list args)))
+                  (setf (nth (1+ pos) copy) (nreverse vars))
+                  (values copy view-kind view-value))
+                (values (remove-in-pair args pos) view-kind view-value)))))))
+
 (defmacro q (&rest args)
   "Execute a Datalog query against the current database.
 
 ARGS is a property list with keys:
   :select   - list of return variables (required)
   :where    - list of clauses (required)
-  :in       - input variables
+  :in       - input variables, plus at most one view option:
+              (:as-of TX-ID)  query the database as of a transaction
+              (:since TX-ID)  only datoms asserted after a transaction
+              (:history T)    all historical values, incl. retracted
   :with     - keep-but-not-return variables
   :limit    - max rows
   :offset   - rows to skip
   :order-by - ordering
 
 Returns a list of result rows."
-  (let ((query-form (cons 'q args)))
-    `(progn
-       (unless *peer*
-         (error "No peer connected; call CONNECT first."))
-       (kairos/query/executor:execute-query
-        ',query-form
-        :db (kairos/peer:peer-db *peer*)
-        :rules *rule-db*
-        :schema (kairos/peer:peer-schema *peer*)))))
+  (multiple-value-bind (clean-args view-kind view-value)
+      (split-view-options args)
+    (let ((db-expr (case view-kind
+                     ((nil) '(kairos/peer:peer-db *peer*))
+                     (:as-of `(kairos/transactor:db-as-of
+                               (kairos/peer:peer-db *peer*) ,view-value))
+                     (:since `(kairos/transactor:db-since
+                               (kairos/peer:peer-db *peer*) ,view-value))
+                     (:history '(kairos/transactor:db-history
+                                 (kairos/peer:peer-db *peer*))))))
+      `(progn
+         (unless *peer*
+           (error "No peer connected; call CONNECT first."))
+         (kairos/query/executor:execute-query
+          ',(cons 'q clean-args)
+          :db ,db-expr
+          :rules *rule-db*
+          :schema (kairos/peer:peer-schema *peer*))))))
 
 (defmacro q-first (&rest args)
   "Execute a Datalog query and return the first result row, or NIL.
@@ -157,15 +225,32 @@ Each ATTRIBUTE is a list suitable for DEFATTRIBUTE."
 
 (defmacro with-transaction (&body body)
   "Execute BODY within a transaction.
-Datoms asserted or retracted within BODY are committed atomically when
-BODY returns normally.  On error, the transaction is aborted."
+Datoms asserted or retracted within BODY (via TX-ASSERT / TX-RETRACT)
+are committed atomically when BODY returns normally.  On error, the
+transaction is aborted.
+
+After a successful commit, the peer's cached basis is synchronized so
+Q sees the transaction's effects immediately."
   (let ((tx-var (gensym "TX")))
     `(let ((,tx-var *transactor*))
        (unless ,tx-var
          (error "No transactor connected; call CONNECT first."))
        (let ((kairos/transactor:*transactor* ,tx-var))
-         (kairos/transactor:with-transaction ()
-           ,@body)))))
+         (multiple-value-prog1
+             (kairos/transactor:with-transaction ()
+               ,@body)
+           (when *peer*
+             (kairos/peer:peer-sync *peer*)))))))
+
+(defun tx-assert (e a v)
+  "Assert the datom (E, A, V) within the current WITH-TRANSACTION body.
+Datoms collected this way commit atomically when the body returns
+normally."
+  (kairos/transactor:tx-assert e a v))
+
+(defun tx-retract (e a v)
+  "Retract the datom (E, A, V) within the current WITH-TRANSACTION body."
+  (kairos/transactor:tx-retract e a v))
 
 (defmacro with-db ((path &key (cache-capacity 4096) schema) &body body)
   "Connect to the database at PATH, execute BODY, then disconnect.

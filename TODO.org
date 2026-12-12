@@ -329,7 +329,7 @@ replay) becomes slow.  Need periodic checkpointing.
   - Query logging with slow-query detection
   - Health check endpoint
 
-**Phase 10 results (P1 + P2 + P4): 719 checks, 0 fail.**
+**Phase 10 results (P1 + P2 + P4 + API fixes): 730 checks, 0 fail.**
 
 Security features implemented:
 - =KAIROS/CRYPTO= module: AES-256-CTR + HMAC-SHA256 authenticated

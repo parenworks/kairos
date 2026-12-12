@@ -920,6 +920,7 @@ how many datoms are fetched per segment read."))
         #:kairos/query/executor)
   (:shadow #:transact #:db #:db-as-of #:db-since #:db-history #:db-basis
            #:with-transaction)
+  (:shadow #:tx-assert #:tx-retract)
   (:shadow #:q)
   (:export ;; Core API
            #:connect
@@ -941,6 +942,8 @@ how many datoms are fetched per segment read."))
            #:defschema
            ;; Transaction macros
            #:with-transaction
+           #:tx-assert
+           #:tx-retract
            #:with-db
            ;; Conditions
            #:kairos-error
@@ -969,10 +972,10 @@ and may change between versions.
 
 Typical usage:
 
-  (kairos:connect \"/path/to/db\")
-  (kairos:defattribute :person/name :db.type/string :db.card/one)
-  (kairos:with-transaction ()
-    (kairos:transact `[,(kairos:make-datom :person/1 :person/name \"Alice\")]))
+  (defparameter *schema*
+    (kairos:defschema (:person/name :db.type/string :db.card/one)))
+  (kairos:connect \"/path/to/db\" :schema *schema*)
+  (kairos:transact (list (kairos:make-datom 1 :person/name \"Alice\")))
   (kairos:q :select (?name)
             :where ((?p :person/name ?name)))
 
@@ -1000,6 +1003,8 @@ executed many times with different inputs."))
                 #:defattribute
                 #:defschema
                 #:with-transaction
+                #:tx-assert
+                #:tx-retract
                 #:with-db
                 #:kairos-error
                 #:transaction-conflict
@@ -1027,6 +1032,8 @@ executed many times with different inputs."))
            #:defattribute
            #:defschema
            #:with-transaction
+           #:tx-assert
+           #:tx-retract
            #:with-db
            #:kairos-error
            #:transaction-conflict

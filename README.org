@@ -45,34 +45,44 @@ engine.
 ;; Load Kairos
 (asdf:load-system :kairos)
 
-;; Connect to (or create) a database
-(kairos:connect "/data/mydb")
+;; Define a schema. Attributes are values: build them first, then
+;; connect with the schema.
+(defparameter *schema*
+  (kairos:defschema
+    (:person/name :db.type/string :db.card/one
+                  :doc "A person's full name")
+    (:person/email :db.type/string :db.card/one :unique :identity)
+    (:person/employer :db.type/ref :db.card/one)))
 
-;; Define a schema
-(kairos:defattribute :person/name :db.type/string :db.card/one
-  :doc "A person's full name")
-(kairos:defattribute :person/email :db.type/string :db.card/one
-  :unique :identity)
-(kairos:defattribute :person/employer :db.type/ref :db.card/one)
+;; Connect to (or create) a database, passing the schema
+(kairos:connect "/data/mydb" :schema *schema*)
 
 ;; Transact some data
-(kairos:with-transaction ()
-  (kairos:transact
-   (list (kairos:make-datom 1 :person/name "Alice")
-         (kairos:make-datom 1 :person/email "alice@example.com")
-         (kairos:make-datom 1 :person/employer 2)
-         (kairos:make-datom 2 :person/name "Acme Corp"))))
+(kairos:transact
+ (list (kairos:make-datom 1 :person/name "Alice")
+       (kairos:make-datom 1 :person/email "alice@example.com")
+       (kairos:make-datom 1 :person/employer 2)
+       (kairos:make-datom 2 :person/name "Acme Corp")))
 
 ;; Query
 (kairos:q :select (?name ?email)
           :where ((?p :person/name ?name)
                   (?p :person/email ?email)))
 
-;; Time travel: who had this email at transaction 5?
+;; Change a value inside a transaction
+(kairos:with-transaction ()
+  (kairos:tx-retract 1 :person/name "Alice")
+  (kairos:tx-assert 1 :person/name "Alice Smith"))
+
+;; Time travel: who had which name at transaction 1?
 (kairos:q :select (?name)
-          :where ((?p :person/name ?name)
-                  (?p :person/email "alice@example.com"))
-          :in (:as-of 5))
+          :where ((?p :person/name ?name))
+          :in (:as-of 1))
+
+;; ...with full history, retracted values included
+(kairos:q :select (?name)
+          :where ((?p :person/name ?name))
+          :in (:history t))
 
 ;; Define a rule and use it
 (kairos:defrule (ancestor ?a ?d)
@@ -271,7 +281,7 @@ the generated reference, so the gap is always visible.
 * Status
 
 Kairos is feature-complete through Phase 10 P4 (security hardening +
-WAL checkpointing) with 719 passing tests.  See =TODO.org= for the
+WAL checkpointing) with 730 passing tests.  See =TODO.org= for the
 full task list and progress.
 
 * License

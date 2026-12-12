@@ -8,3 +8,5 @@
 .__fasl-cache/
 test-*.log
 *.log
+.vorg.db
+*.db

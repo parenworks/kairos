@@ -122,7 +122,8 @@ Or via ASDF:
         #:kairos/schema)
   (:shadowing-import-from #:kairos/api
                           #:transact #:db #:db-as-of #:db-since #:db-history
-                          #:db-basis #:with-transaction #:q)
+                          #:db-basis #:with-transaction #:q
+                          #:tx-assert #:tx-retract)
   (:documentation "Unit tests for the cache, peer, and public API."))
 
 (defpackage #:kairos/tests/e2e
@@ -137,7 +138,8 @@ Or via ASDF:
         #:kairos/query/rules)
   (:shadowing-import-from #:kairos/api
                           #:transact #:db #:db-as-of #:db-since #:db-history
-                          #:db-basis #:with-transaction #:q)
+                          #:db-basis #:with-transaction #:q
+                          #:tx-assert #:tx-retract)
   (:documentation "End-to-end integration tests for Kairos."))
 
 (defpackage #:kairos/tests/crypto
