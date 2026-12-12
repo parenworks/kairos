@@ -52,7 +52,7 @@ they participate in."
 ;; instead of STRING< on symbol names.  The mapping is global because
 ;; attribute names are globally unique keywords.
 
-(defvar *attribute-ids* (make-hash-table :test 'eq)
+(defvar *attribute-ids* (make-hash-table :test 'eq :synchronized t)
   "Hash table mapping attribute name (symbol) → fixnum ID.")
 
 (defvar *id-attributes* (make-array 0 :adjustable t :fill-pointer 0)
@@ -60,6 +60,8 @@ they participate in."
 
 (defvar *next-attribute-id* 0
   "Next attribute ID to assign.")
+
+(defvar *attribute-lock* (bt:make-lock "attribute-registry"))
 
 (declaim (inline attribute-id attribute-name-for-id))
 
@@ -69,19 +71,20 @@ they participate in."
 
 (defun attribute-name-for-id (id)
   "Return the attribute name (symbol) for fixnum ID, or NIL."
-  (when (and (>= id 0) (< id (length *id-attributes*)))
-    (aref *id-attributes* id)))
+  (bt:with-lock-held (*attribute-lock*)
+    (when (and (>= id 0) (< id (length *id-attributes*)))
+      (aref *id-attributes* id))))
 
 (defun register-attribute-id (name)
   "Assign a fixnum ID to attribute NAME if not already assigned.
 Returns the ID.  Called automatically by schema:register-attribute."
   (declare (optimize (speed 3) (safety 0)))
-  (or (gethash name *attribute-ids*)
-      (let ((id *next-attribute-id*))
-        (setf (gethash name *attribute-ids*) id)
-        (vector-push-extend name *id-attributes*)
-        (incf *next-attribute-id*)
-        id)))
+  (bt:with-lock-held (*attribute-lock*)
+    (or (gethash name *attribute-ids*)
+        (let ((id *next-attribute-id*))
+          (vector-push-extend name *id-attributes*)
+          (incf *next-attribute-id*)
+          (setf (gethash name *attribute-ids*) id)))))
 
 (defun datom= (d1 d2)
   "Return T if D1 and D2 are the same datom (all five slots equal)."

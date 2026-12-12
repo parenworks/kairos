@@ -75,7 +75,8 @@ Returns the decoded payload (a plist), or NIL on EOF."
       (when (> len *message-max-size*)
         (error "Message too large: ~A bytes (max ~A)" len *message-max-size*))
       (let ((data (make-array len :element-type '(unsigned-byte 8))))
-        (read-sequence data stream)
+        (unless (= len (read-sequence data stream))
+          (error "Incomplete wire message."))
         (conspack:decode data)))))
 
 ;; ── Server ──
@@ -95,6 +96,8 @@ Returns the decoded payload (a plist), or NIL on EOF."
    (socket :accessor wire-server-socket :initform nil
            :documentation "The listening socket.")
    (running :accessor wire-server-running-p :initform nil)
+   (idle-timeout :initarg :idle-timeout :reader wire-server-idle-timeout
+                 :documentation "Seconds allowed for a handshake or one complete request.")
    (tls :initarg :tls :reader wire-server-tls
         :initform nil
         :documentation "TLS configuration.  When non-NIL, accepted
@@ -142,8 +145,8 @@ sync their basis.
 START-SERVER accepts connections on a dedicated thread and handles
 each connection on its own thread, so concurrent clients query in
 parallel (the immutable data model makes the read path lock-free).
-STOP-SERVER releases the listening port. Idle handlers exit on their
-next read, even if the same server has since restarted.
+STOP-SERVER releases the listening port. Idle handlers exit at their
+read deadline or on the next request, even after a restart.
 
 When TLS is configured, connections are encrypted.  When an auth
 provider is configured, clients must authenticate before performing
@@ -151,6 +154,7 @@ any operation."))
 
 (defun make-wire-server (transactor &key schema rules host port tls
                                          auth-provider
+                                         (idle-timeout 60)
                                          (result-cache-capacity 256)
                                          metrics)
   "Create a WIRE-SERVER backed by TRANSACTOR.
@@ -160,7 +164,9 @@ HOST and PORT specify the bind address (defaults: 127.0.0.1:4242).
 TLS is a plist (:cert-file :key-file) for encrypted transport.
 AUTH-PROVIDER is a KAIROS/CRYPTO:AUTH-PROVIDER for client authentication.
 When either is NIL, the corresponding security feature is disabled."
+  (check-type idle-timeout (real (0) *))
   (make-instance 'wire-server
+                 :idle-timeout idle-timeout
                  :transactor transactor
                  :schema schema
                  :rules rules
@@ -216,8 +222,10 @@ the server stops exits here rather than serving."
     (unwind-protect
          (when (serving-p server listener)
            (handler-case
-               (let ((stream (wrap-server-stream server client)))
+               (let ((stream (sb-ext:with-timeout (wire-server-idle-timeout server)
+                               (wrap-server-stream server client))))
                  (handle-client server stream listener))
+             (sb-ext:timeout () nil)
              ;; A closed socket (stop-server) or any handler error:
              ;; the unwind-protect below still cleans up.
              (error () nil)))
@@ -256,8 +264,8 @@ descriptor can be reused by the OS under the sleeping poll, hanging
 it forever). So STOP-SERVER never touches a client socket. Handlers
 exit themselves: the running check at the top of their request loop
 refuses the next request, and a disconnecting client ends them with
-EOF. An abandoned handler is safe: it serves nothing and exits when
-its client disconnects. The listening socket IS closed here: the
+EOF. Idle reads have a deadline enforced by the handler thread.
+The listening socket IS closed here: the
 acceptor exits through the poke connection below and the loop
 condition, and the port is released synchronously.
 
@@ -281,7 +289,8 @@ Returns the SERVER; it can be started again with START-SERVER."
   ;; client's next request or disconnect. What remains after the grace
   ;; period is abandoned, not killed: it is doomed and harmless.
   (let ((deadline (+ (get-universal-time) 2)))
-    (loop while (and (wire-server-handlers server)
+    (loop while (and (bt:with-lock-held ((wire-server-conn-lock server))
+                       (wire-server-handlers server))
                      (< (get-universal-time) deadline))
           do (sleep 0.05)))
   (setf (wire-server-acceptor server) nil)
@@ -319,7 +328,11 @@ Tracks per-connection authentication state.  When an auth provider is
 configured, only :ping and :auth are allowed before authentication."
   (let ((auth-role nil))
     (loop
-      (let ((request (decode-message stream)))
+      ;; Bound the whole frame, not query execution or transaction durability.
+      (let ((request (handler-case
+                         (sb-ext:with-timeout (wire-server-idle-timeout server)
+                           (decode-message stream))
+                       (sb-ext:timeout () nil))))
         (unless request
           (return))
         ;; A stopped server serves nothing: the request that woke us

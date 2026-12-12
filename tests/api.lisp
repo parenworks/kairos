@@ -275,6 +275,17 @@
       (is (= 1 hits))
       (is (= 1 misses)))))
 
+(test peer-rechecks-cached-bytes
+  (let* ((storage (kairos/storage/block:make-memory-block-store))
+         (bytes (babel:string-to-octets "original"))
+         (id (kairos/storage/block:block-store-put storage bytes))
+         (peer (kairos/peer:make-peer :storage storage)))
+    (is (equalp bytes (kairos/peer:peer-fetch-block-verified peer id)))
+    (kairos/cache:cache-put (kairos/peer:peer-cache peer) id (babel:string-to-octets "bad"))
+    (signals kairos/storage/block:block-corruption
+      (kairos/peer:peer-fetch-block-verified peer id))
+    (is (equalp bytes (kairos/peer:peer-fetch-block-verified peer id)))))
+
 (test peer-fetch-block-not-found
   "Fetching a non-existent block returns NIL."
   (let* ((storage (kairos/storage/block:make-memory-block-store))

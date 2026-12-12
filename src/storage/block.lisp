@@ -124,7 +124,7 @@ PREFIX (a hex string that block IDs must start with)."))
 
 (defclass memory-block-store (block-store)
   ((table :reader memory-block-store-table
-          :initform (make-hash-table :test 'equalp)))
+          :initform (make-hash-table :test 'equalp :synchronized t)))
   (:documentation
    "A block store that keeps blocks in an in-memory hash table.
 Suitable for testing and ephemeral databases.  Contents are lost when

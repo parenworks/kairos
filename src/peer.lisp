@@ -114,7 +114,12 @@ Returns the block data, or signals an error if verification fails."
   (let ((block (peer-fetch-block peer block-id)))
     (unless block
       (error "Block not found: ~A" block-id))
-    (kairos/storage/block:verify-block block)
+    (unless (kairos/storage/block:verify-block block-id block)
+      (kairos/cache:cache-evict (peer-cache peer) block-id)
+      (error 'kairos/storage/block:block-corruption
+             :block-id block-id
+             :expected-hash (kairos/storage/block:block-id-hash block-id)
+             :actual-hash (ironclad:digest-sequence :sha256 block)))
     block))
 
 (defun peer-prefetch (peer block-ids)

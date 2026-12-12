@@ -279,6 +279,28 @@ final state reflects every transaction."
       (is (= clients (length (cdr box))))
       (is-true (every #'plusp (cdr box))))))
 
+(test idle-and-partial-frame-readers-expire
+  (let* ((schema (make-wire-test-schema))
+         (server (make-wire-server (make-transactor :schema schema)
+                                   :schema schema :idle-timeout 0.25 :port 14265))
+         (clients (loop repeat 2 collect (make-wire-client :port 14265))))
+    (unwind-protect
+         (progn
+           (start-server server)
+           (dolist (client clients)
+             (client-connect client)
+             (is (eq :pong (client-ping client))))
+           (let ((stream (kairos/wire::wire-client-socket (second clients))))
+             (write-byte 0 stream)
+             (finish-output stream))
+           (is-true (loop repeat 100
+                          when (bt:with-lock-held ((kairos/wire::wire-server-conn-lock server))
+                                 (null (kairos/wire::wire-server-handlers server)))
+                            return t
+                          do (sleep 0.02))))
+      (mapc #'client-disconnect clients)
+      (stop-server server))))
+
 (test wire-server-restart-isolates-old-handlers
   "An idle handler from a previous run cannot resume on the same server."
   (let ((server (make-wire-test-server :port 14264))
