@@ -359,3 +359,76 @@ WAL compaction implemented:
 - Query statistics collection and adaptive planning
 - Web admin UI
 - Crux/XTDB compatibility layer (optional)
+
+* Phase 11: roadmap (agreed 2026-12-12)
+
+Work through in sequence; commit directly to main after each stage is
+tested and proven (no PRs).  Each item notes what it unlocks.
+
+** P0: API correctness [DONE, commit 1d6c750, 730 checks]
+
+- [X] :in (:as-of N) / (:since N) / (:history T) in Q (was silently
+  ignored; unknown :in options now fail at macroexpansion)
+- [X] WITH-TRANSACTION syncs the peer basis after commit
+- [X] TX-ASSERT / TX-RETRACT exported from KAIROS
+- [X] README quick start rewritten to the working flow
+- [X] .vorg.db untracked and history rewritten away
+
+** P1: group commit (WAL batching)
+
+Batch concurrent transaction submissions into a single WAL fsync.
+The fsync is the latency floor; batching turns N waits into one.
+Unlocks: high write throughput without changing the single-writer
+model.  Smallest change, biggest write-path win; do first.
+
+** P2: multi-threaded read serving (was Phase 10 P3)
+
+Thread-per-connection (or a pool) on the wire server; concurrent
+query execution across cores.  Immutable segments make reads
+lock-free.  Unlocks: OLTP read scaling AND parallel analytics scans
+(one investment, two gaps).
+
+** P3: segment statistics + planner cost model
+
+Store min/max/count per attribute in segment metadata; planner uses
+real numbers for join ordering and adds predicate pushdown and
+partition pruning.  Unlocks: credible large-scale analytics.
+
+** P4: export bridge (DuckDB, then maybe SQLite)
+
+Materialize a basis (including as-of bases: "the data as it was at
+quarter close") into DuckDB for BI tools.  Days, not months, and a
+genuine differentiator vs SQL databases.  A SQL frontend compiled to
+Datalog is the much later, ambitious variant.
+
+** P5: operational polish (was Phase 10 P5)
+
+- [ ] Connection pooling for wire clients
+- [ ] Query result caching keyed by (query-form, basis-tx-id)
+- [ ] Metrics export, slow-query logging, health check
+
+** P6: API ergonomics
+
+- [ ] Entity ID allocation at transact time (Datomic tempid idiom);
+      today callers hand-pick entity ids, the biggest API footgun
+- [ ] TX-REPORT subscribe: push (tx-id, datoms, new-basis) to peers;
+      reactive apps and clean cache invalidation
+- [ ] Pull API with nested pull and reverse refs (:person/_employer)
+- [ ] :explain on Q (expose the join plan and costs)
+- [ ] Full-text index over string values
+
+** P7: scale-out
+
+- [ ] Paged segments: basis as a tree of block ids, load on demand
+      through the LRU cache; multi-GB databases without holding
+      them in the heap (LMDB-shaped)
+- [ ] History retention / excision ("keep N days")
+- [ ] S3 block store backend
+- [ ] Sharding: one transactor per entity-id range or tenant
+
+** North star: a gilt-style TUI project management application
+
+The eventual user-facing application, built on kairos, running in
+the terminal like gilt.  Everything above feeds it: time travel for
+task history, rules for work-graph queries, the peer cache for
+instant local reads.  Design notes when we get there.

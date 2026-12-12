@@ -1,0 +1,57 @@
+# Kairos: project memory
+
+Immutable, time-traveling EAV database with a Datalog query engine,
+pure Common Lisp (SBCL). Repo: github.com/parenworks/kairos, pushed
+via the `github-parenworks` SSH alias. Owner: Glenn. AGPL-3.0.
+
+## Working conventions (agreed 2026-12-12)
+
+- **Commit directly to main. No PRs.** Commit each stage only after
+  its tests pass and the change is proven.
+- **Writing style, applies everywhere (prose, docs, comments, commit
+  messages, chat):** NO em-dashes and NO double hyphens. Use single
+  hyphens. Em-dashes and double hyphens appear ONLY inside literal
+  CLI flags and code examples where the syntax requires them.
+- Full roadmap and sequencing lives in TODO.org, "Phase 11: roadmap".
+  The north-star application is a gilt-style TUI project management
+  app built on kairos.
+
+## Build / test (verified commands)
+
+- Load: `sbcl --non-interactive --eval '(push #p"~/SourceCode/kairos/" asdf:*central-registry*)' --eval '(ql:quickload :kairos)'`
+- Full test suite: load `:kairos/tests` then `(fiveam:run! :kairos)`.
+  730 checks as of 2026-12-12; keep the count in README.org and
+  TODO.org updated when it changes.
+- A quick API smoke test pattern lives in the conversation history:
+  connect with `:schema`, transact, query with `:in (:as-of N)`.
+
+## Hard-won lessons
+
+- **The public API package shadows transactor symbols.** When
+  re-exporting anything from kairos/transactor through kairos/api,
+  add it to the `:shadow` list in packages.lisp, define a forwarding
+  defun in api.lisp, AND add `:shadowing-import-from` entries in
+  BOTH kairos/tests/api and kairos/tests/e2e (they use both
+  packages; export collisions raise NAME-CONFLICT at load time).
+- **Verify paren balance with a depth-counting script before
+  compiling** appended test code (a missing close paren in one test
+  swallowed every test after it; the reader reported "end of file"
+  three tests downstream). The script must track strings across
+  lines, not per line.
+- **api-level Q view options are handled in the Q macro** (split-view-
+  options), not in the parser: the view keyword/value pairs in :in
+  are extracted at macroexpansion and the peer basis is wrapped in
+  db-as-of / db-since / db-history before execute-query. Unknown :in
+  keywords error at macroexpansion. Keep it that way: silent wrong
+  answers are the worst failure mode a database can have.
+
+## State as of 2026-12-12
+
+- P0 API correctness fixes landed (commit 1d6c750, rewritten to
+  61c4f28 after the vorg.db history purge): time travel in Q,
+  WITH-TRANSACTION peer sync, exported tx helpers, README fixes.
+- .vorg.db (a personal SQLite org-mode database, accidentally
+  committed in a "Documentation update") was untracked AND history-
+  rewritten away with git filter-branch. GitHub still has it until
+  the rewritten history is force-pushed.
+- Next in sequence: Phase 11 P1, group commit (WAL batching).
