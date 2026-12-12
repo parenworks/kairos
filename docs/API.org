@@ -52,18 +52,34 @@ first.  The RETRY-TRANSACTION restart is available, which re-attempts
 the transaction from a fresh basis.  Application code can also choose
 to propagate the condition.
 
+** Generic functions
+*** =transactor-group-commit-p=
+
+: (transactor-group-commit-p object)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =transactor-next-entity-id=
+
+: (transactor-next-entity-id object)
+
+/Undocumented: this exported symbol needs a docstring./
+
 ** Functions
+*** =add-tx-listener=
+
+: (add-tx-listener transactor function)
+
+Call FUNCTION with (TX-ID DATOMS VIEW) after every committed
+transaction, outside every lock: reactive applications, cache
+invalidation, audit trails. Listener errors are contained: they
+print and never break the commit. Returns FUNCTION.
 *** =connect=
 
-: (connect path &key (cache-capacity 4096) schema)
+: (connect path &key (cache-capacity 4096) schema encryption-key)
 
-Connect to a Kairos database at PATH.
-
-Creates a peer and (if a WAL file exists) a transactor for write-through.
-Sets *PEER* and *TRANSACTOR* dynamically.  Returns the peer.
-
-If PATH does not exist, a new empty database is created.
-If SCHEMA is provided, it is used; otherwise an empty schema is created.
+Open the WAL at PATH, recovering its checkpoint and subsequent writes.
+Use :MEMORY for an ephemeral database. Supply the original SCHEMA on
+reopen unless it is available from a checkpoint. Returns the peer.
 *** =datom-a=
 
 : (datom-a instance)
@@ -117,8 +133,7 @@ Return a database view containing only datoms asserted after TX-ID.
 
 : (disconnect)
 
-Disconnect from the current database.
-Flushes the peer cache and clears *PEER* and *TRANSACTOR*.
+Disconnect the current peer and close its write-ahead log.
 *** =entity=
 
 : (entity eid)
@@ -130,6 +145,28 @@ Each attribute/value pair is included.
 : (make-datom e a v &optional (tx 0) (added-p t))
 
 Create a new DATOM with entity E, attribute A, value V, transaction id TX (default 0), and added-p flag (default T). When ADDED-P is NIL, the datom represents a retraction.
+*** =remove-tx-listener=
+
+: (remove-tx-listener transactor function)
+
+Remove FUNCTION from TRANSACTOR's transaction listeners.
+*** =resolve-tempids=
+
+: (resolve-tempids transactor datoms)
+
+Allocate real entity ids for every tempid in DATOMS (a list or
+vector), rewriting both entity positions and :db.type/ref VALUES that
+name a tempid. Returns the new datom list and an alist of
+(tempid . allocated-id). Runs under the transactor lock: the
+allocation counter is monotonic and call-ordered.
+*** =tempid-p=
+
+: (tempid-p x)
+
+Whether X is a temporary entity id: a string, keyword, or symbol
+standing in for an entity the transactor will allocate. Datomic's
+tempid idiom: hand the placeholder to MAKE-DATOM and let TRANSACT
+resolve it, returning the mapping as its second value.
 *** =touch=
 
 : (touch entity-plist)
@@ -142,7 +179,19 @@ so TOUCH is a no-op.
 : (transact datoms)
 
 Apply DATOMS (a list of DATOMs) as a single atomic transaction.
-Uses the current *TRANSACTOR*.  Returns the new database basis.
+Returns the new view and the tempid mapping as a second value.
+*** =tx-assert=
+
+: (tx-assert e a v)
+
+Assert the datom (E, A, V) within the current WITH-TRANSACTION body.
+Datoms collected this way commit atomically when the body returns
+normally.
+*** =tx-retract=
+
+: (tx-retract e a v)
+
+Retract the datom (E, A, V) within the current WITH-TRANSACTION body.
 
 ** Macros
 *** =defattribute=
@@ -173,7 +222,10 @@ Execute a Datalog query against the current database.
 ARGS is a property list with keys:
   :select   - list of return variables (required)
   :where    - list of clauses (required)
-  :in       - input variables
+  :in       - input variables, plus at most one view option:
+              (:as-of TX-ID)  query the database as of a transaction
+              (:since TX-ID)  only datoms asserted after a transaction
+              (:history T)    all historical values, incl. retracted
   :with     - keep-but-not-return variables
   :limit    - max rows
   :offset   - rows to skip
@@ -195,7 +247,7 @@ Execute a Datalog query and return the first result row, or NIL.
 Same arguments as Q.
 *** =with-db=
 
-: (with-db (path &key (cache-capacity 4096) schema) &body body)
+: (with-db (path &key (cache-capacity 4096) schema encryption-key) &body body)
 
 Connect to the database at PATH, execute BODY, then disconnect.
 *PEER* and *TRANSACTOR* are bound dynamically for the duration of BODY.
@@ -204,8 +256,12 @@ Connect to the database at PATH, execute BODY, then disconnect.
 : (with-transaction &body body)
 
 Execute BODY within a transaction.
-Datoms asserted or retracted within BODY are committed atomically when
-BODY returns normally.  On error, the transaction is aborted.
+Datoms asserted or retracted within BODY (via TX-ASSERT / TX-RETRACT)
+are committed atomically when BODY returns normally.  On error, the
+transaction is aborted.
+
+After a successful commit, the peer's cached basis is synchronized so
+Q sees the transaction's effects immediately.
 
 ** Structures
 *** =datom=
@@ -242,18 +298,34 @@ first.  The RETRY-TRANSACTION restart is available, which re-attempts
 the transaction from a fresh basis.  Application code can also choose
 to propagate the condition.
 
+** Generic functions
+*** =transactor-group-commit-p=
+
+: (transactor-group-commit-p object)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =transactor-next-entity-id=
+
+: (transactor-next-entity-id object)
+
+/Undocumented: this exported symbol needs a docstring./
+
 ** Functions
+*** =add-tx-listener=
+
+: (add-tx-listener transactor function)
+
+Call FUNCTION with (TX-ID DATOMS VIEW) after every committed
+transaction, outside every lock: reactive applications, cache
+invalidation, audit trails. Listener errors are contained: they
+print and never break the commit. Returns FUNCTION.
 *** =connect=
 
-: (connect path &key (cache-capacity 4096) schema)
+: (connect path &key (cache-capacity 4096) schema encryption-key)
 
-Connect to a Kairos database at PATH.
-
-Creates a peer and (if a WAL file exists) a transactor for write-through.
-Sets *PEER* and *TRANSACTOR* dynamically.  Returns the peer.
-
-If PATH does not exist, a new empty database is created.
-If SCHEMA is provided, it is used; otherwise an empty schema is created.
+Open the WAL at PATH, recovering its checkpoint and subsequent writes.
+Use :MEMORY for an ephemeral database. Supply the original SCHEMA on
+reopen unless it is available from a checkpoint. Returns the peer.
 *** =datom-a=
 
 : (datom-a instance)
@@ -307,8 +379,7 @@ Return a database view containing only datoms asserted after TX-ID.
 
 : (disconnect)
 
-Disconnect from the current database.
-Flushes the peer cache and clears *PEER* and *TRANSACTOR*.
+Disconnect the current peer and close its write-ahead log.
 *** =entity=
 
 : (entity eid)
@@ -320,6 +391,28 @@ Each attribute/value pair is included.
 : (make-datom e a v &optional (tx 0) (added-p t))
 
 Create a new DATOM with entity E, attribute A, value V, transaction id TX (default 0), and added-p flag (default T). When ADDED-P is NIL, the datom represents a retraction.
+*** =remove-tx-listener=
+
+: (remove-tx-listener transactor function)
+
+Remove FUNCTION from TRANSACTOR's transaction listeners.
+*** =resolve-tempids=
+
+: (resolve-tempids transactor datoms)
+
+Allocate real entity ids for every tempid in DATOMS (a list or
+vector), rewriting both entity positions and :db.type/ref VALUES that
+name a tempid. Returns the new datom list and an alist of
+(tempid . allocated-id). Runs under the transactor lock: the
+allocation counter is monotonic and call-ordered.
+*** =tempid-p=
+
+: (tempid-p x)
+
+Whether X is a temporary entity id: a string, keyword, or symbol
+standing in for an entity the transactor will allocate. Datomic's
+tempid idiom: hand the placeholder to MAKE-DATOM and let TRANSACT
+resolve it, returning the mapping as its second value.
 *** =touch=
 
 : (touch entity-plist)
@@ -332,7 +425,19 @@ so TOUCH is a no-op.
 : (transact datoms)
 
 Apply DATOMS (a list of DATOMs) as a single atomic transaction.
-Uses the current *TRANSACTOR*.  Returns the new database basis.
+Returns the new view and the tempid mapping as a second value.
+*** =tx-assert=
+
+: (tx-assert e a v)
+
+Assert the datom (E, A, V) within the current WITH-TRANSACTION body.
+Datoms collected this way commit atomically when the body returns
+normally.
+*** =tx-retract=
+
+: (tx-retract e a v)
+
+Retract the datom (E, A, V) within the current WITH-TRANSACTION body.
 
 ** Macros
 *** =defattribute=
@@ -363,7 +468,10 @@ Execute a Datalog query against the current database.
 ARGS is a property list with keys:
   :select   - list of return variables (required)
   :where    - list of clauses (required)
-  :in       - input variables
+  :in       - input variables, plus at most one view option:
+              (:as-of TX-ID)  query the database as of a transaction
+              (:since TX-ID)  only datoms asserted after a transaction
+              (:history T)    all historical values, incl. retracted
   :with     - keep-but-not-return variables
   :limit    - max rows
   :offset   - rows to skip
@@ -385,7 +493,7 @@ Execute a Datalog query and return the first result row, or NIL.
 Same arguments as Q.
 *** =with-db=
 
-: (with-db (path &key (cache-capacity 4096) schema) &body body)
+: (with-db (path &key (cache-capacity 4096) schema encryption-key) &body body)
 
 Connect to the database at PATH, execute BODY, then disconnect.
 *PEER* and *TRANSACTOR* are bound dynamically for the duration of BODY.
@@ -394,8 +502,12 @@ Connect to the database at PATH, execute BODY, then disconnect.
 : (with-transaction &body body)
 
 Execute BODY within a transaction.
-Datoms asserted or retracted within BODY are committed atomically when
-BODY returns normally.  On error, the transaction is aborted.
+Datoms asserted or retracted within BODY (via TX-ASSERT / TX-RETRACT)
+are committed atomically when BODY returns normally.  On error, the
+transaction is aborted.
+
+After a successful commit, the peer's cached basis is synchronized so
+Q sees the transaction's effects immediately.
 
 ** Structures
 *** =datom=
@@ -431,23 +543,16 @@ The current transactor, bound by CONNECT/WITH-DB.
 ** Functions
 *** =backup-to-file=
 
-: (backup-to-file transactor path &key block-store)
+: (backup-to-file transactor path &key block-store encryption-key)
 
-Create a backup of TRANSACTOR's data at PATH.
-If BLOCK-STORE is provided, its blocks are included in the backup.
-If BLOCK-STORE is nil, only the WAL and schema are backed up.
-
-Returns the number of bytes written.
+Save the complete published basis, optionally including verified blocks.
+Use ENCRYPTION-KEY or inherit the WAL key. Return the number of bytes written.
 *** =restore-from-file=
 
-: (restore-from-file path &key block-store-dir wal-path)
+: (restore-from-file path &key block-store-dir wal-path encryption-key)
 
-Restore a backup from PATH.
-BLOCK-STORE-DIR specifies where to recreate the block store.
-WAL-PATH specifies where to recreate the WAL.
-
-Returns (VALUES transactor block-store) where transactor has replayed
-the WAL and is ready for use.
+Verify PATH first. Restore in memory or to an empty WAL-PATH.
+Return a ready transactor and the restored block store.
 
 ** Constants
 *** =+backup-magic+=
@@ -657,11 +762,18 @@ Thread-safe: acquires the cache's internal mutex.
 * Package =kairos/checkpoint=
 
 ** Functions
+*** =build-basis-from-datoms=
+
+: (build-basis-from-datoms datoms schema tx-id)
+
+Build a BASIS from a vector of datoms, schema, and tx-id.
+Uses bulk-insert to insert all datoms into all four indexes at once.
 *** =checkpoint-and-truncate=
 
-: (checkpoint-and-truncate transactor &key (path nil path-supplied-p))
+: (checkpoint-and-truncate transactor &key path)
 
 Create a checkpoint and truncate the WAL in one operation.
+If PATH is supplied, also save the checkpoint at the standard recovery path.
 Returns (VALUES checkpoint-tx-id records-kept records-removed).
 *** =checkpoint-datoms=
 
@@ -696,7 +808,7 @@ The checkpoint file sits next to the WAL with a .ckpt suffix.
 /Undocumented: this exported symbol needs a docstring./
 *** =create-checkpoint=
 
-: (create-checkpoint transactor &key (path nil path-supplied-p))
+: (create-checkpoint transactor &key path)
 
 Create a checkpoint of TRANSACTOR's current basis.
 Writes all datoms from the EAVT index (which contains all datoms) plus
@@ -706,11 +818,10 @@ PATH overrides the default checkpoint path (derived from the WAL path).
 If the transactor has no WAL, PATH must be supplied.
 *** =load-checkpoint=
 
-: (load-checkpoint path)
+: (load-checkpoint path &key encryption-key)
 
 Load a checkpoint from PATH.
-Returns a CHECKPOINT struct with tx-id, datoms, and schema, or NIL if
-the file does not exist or is invalid.
+Returns NIL for an absent checkpoint. Invalid or truncated files signal an error.
 *** =make-transactor-with-checkpoint=
 
 : (make-transactor-with-checkpoint wal-path &key encryption-key schema)
@@ -724,7 +835,7 @@ loaded from it and only WAL records with tx-id > checkpoint-tx-id are
 replayed.  If no checkpoint exists, all WAL records are replayed from
 scratch (same as MAKE-TRANSACTOR).
 
-SCHEMA (if provided) overrides the checkpoint's schema.
+SCHEMA, if provided, must match the checkpoint's schema.
 *** =maybe-rotate-wal=
 
 : (maybe-rotate-wal transactor &key (max-size *default-max-wal-size*))
@@ -744,15 +855,14 @@ loaded from it and only WAL records with tx-id > checkpoint-tx-id are
 replayed.  If no checkpoint exists, all WAL records are replayed from
 scratch.
 
-SCHEMA (if provided) overrides the checkpoint's schema; otherwise the
-checkpoint's schema is used (or an empty schema if no checkpoint).
+SCHEMA must match the stored replay identity when available.
 *** =truncate-wal=
 
 : (truncate-wal wal checkpoint-tx-id)
 
 Truncate WAL records with tx-id <= CHECKPOINT-TX-ID.
 Rewrites the WAL file keeping only records with tx-id > CHECKPOINT-TX-ID.
-The WAL must be closed before calling this function.
+The caller must serialize this operation with writes.
 *** =wal-size=
 
 : (wal-size wal)
@@ -1186,7 +1296,7 @@ The file should contain at least 32 bytes of random data.
 
 Convert a 12-byte nonce to a 16-byte AES initialization vector.
 The nonce is zero-padded to 16 bytes.  This is safe because AES-CTR
-treats the IV as a counter: the first 12 bytes are the nonce and the
+treats the IV as a counter: the first 12 bytes are our nonce and the
 last 4 bytes are the block counter (incremented internally by Ironclad).
 *** =role-allows-p=
 
@@ -1356,6 +1466,64 @@ Alist mapping index order keywords to their key functions.
 
 Vector mapping fixnum ID → attribute name (symbol).
 
+* Package =kairos/excision=
+
+** Functions
+*** =current-state-datoms=
+
+: (current-state-datoms basis)
+
+The datoms representing the CURRENT state of BASIS: every active
+assertion visible in the standard view (added, not retracted).
+*** =excise-history-before=
+
+: (excise-history-before basis tx-id)
+
+Return a new basis preserving every as-of state from TX-ID through
+the original head. Does not modify existing snapshots or durable storage.
+
+* Package =kairos/export=
+
+** Functions
+*** =duckdb-cli-p=
+
+: (duckdb-cli-p)
+
+Whether the DuckDB command line tool is on PATH.
+*** =export-datoms-csv=
+
+: (export-datoms-csv db path)
+
+Write the datoms table (entity, attribute, value, tx, added) for
+DB to PATH as CSV. Works on any view: an as-of basis writes only the
+datoms visible at that transaction; a history view includes
+retractions. Returns PATH.
+*** =export-duckdb=
+
+: (export-duckdb db duckdb-path &key (csv-directory nil))
+
+Materialize DB (a basis or any view) into a DuckDB database file at
+DUCKDB-PATH.
+
+Writes the two CSV tables (datoms, entities) into CSV-DIRECTORY (a
+temporary directory when NIL), then, when the DuckDB CLI is
+available, builds DUCKDB-PATH with both tables from them. Without the
+CLI, the CSVs are written beside DUCKDB-PATH and the exact command to
+finish the import is returned as the second value, so the export is
+never blocked on a missing tool.
+
+Returns PATH and a status: :DUCKDB when the database was built,
+:CSV-ONLY with the printed command otherwise.
+*** =export-entities-csv=
+
+: (export-entities-csv db path)
+
+Write the wide entities table for DB to PATH as CSV: one row per
+entity, one column per attribute (card-many values joined with
+"; "). A history view pivots the state at the end of its window;
+the datoms table separately records all historical changes.
+Returns PATH.
+
 * Package =kairos/index/aevt=
 
 ** Classes
@@ -1367,6 +1535,13 @@ Serves 'for this attribute, which entities have values' queries.
 AEVT-LOOKUP-ATTRIBUTE returns all datoms with a given attribute name.
 This is the workhorse for Datalog clauses of the form
 (?e :attribute ?v).
+
+** Generic functions
+*** =aevt-tree=
+
+: (aevt-tree object)
+
+/Undocumented: this exported symbol needs a docstring./
 
 ** Functions
 *** =aevt-bulk-insert=
@@ -1430,6 +1605,13 @@ specific value.
 Only attributes declared as :indexed in the schema are included in
 the AVET index.
 
+** Generic functions
+*** =avet-tree=
+
+: (avet-tree object)
+
+/Undocumented: this exported symbol needs a docstring./
+
 ** Functions
 *** =avet-bulk-insert=
 
@@ -1488,6 +1670,13 @@ The EAVT index: datoms sorted by Entity, Attribute, Value, Tx.
 This is the primary index for 'give me everything about this entity'
 queries.  EAVT-LOOKUP-ENTITY returns all datoms for a given entity id.
 EAVT-RANGE supports range scans over entity ids.
+
+** Generic functions
+*** =eavt-tree=
+
+: (eavt-tree object)
+
+/Undocumented: this exported symbol needs a docstring./
 
 ** Functions
 *** =eavt-bulk-insert=
@@ -1550,6 +1739,13 @@ only for attributes declared :db.type/ref in the schema.
 VAET-LOOKUP-REF returns all datoms whose value is a given entity id,
 enabling reverse navigation without scanning the EAVT index.
 
+** Generic functions
+*** =vaet-tree=
+
+: (vaet-tree object)
+
+/Undocumented: this exported symbol needs a docstring./
+
 ** Functions
 *** =make-vaet-index=
 
@@ -1599,6 +1795,85 @@ Used for retractions.
 Search INDEX for datoms whose value (entity ref) is V, and
 optionally matching attribute A and entity E.
 
+* Package =kairos/metrics=
+
+** Classes
+*** =metrics=
+
+Operational counters and a slow-query log. Every mutation runs
+under the lock; METRICS-SNAPSHOT takes a consistent copy.
+
+** Generic functions
+*** =metrics-cache-hit-count=
+
+: (metrics-cache-hit-count object)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =metrics-cache-miss-count=
+
+: (metrics-cache-miss-count object)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =metrics-query-count=
+
+: (metrics-query-count object)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =metrics-slow-queries=
+
+: (metrics-slow-queries object)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =metrics-transact-count=
+
+: (metrics-transact-count object)
+
+/Undocumented: this exported symbol needs a docstring./
+
+** Functions
+*** =make-metrics=
+
+: (make-metrics &key (slow-threshold 0.1))
+
+Create a METRICS registry with a SLOW-QUERY threshold in seconds.
+*** =metrics-snapshot=
+
+: (metrics-snapshot metrics)
+
+A consistent plist copy of METRICS: counters, the mean query time,
+the cache hit rate, and the current slow-query log.
+*** =now-seconds=
+
+: (now-seconds)
+
+Wall-clock seconds as a single-float.
+*** =record-cache-hit=
+
+: (record-cache-hit metrics)
+
+Record one result-cache hit.
+*** =record-cache-miss=
+
+: (record-cache-miss metrics)
+
+Record one result-cache miss.
+*** =record-connection=
+
+: (record-connection metrics)
+
+Record one accepted connection.
+*** =record-query=
+
+: (record-query metrics duration query-form)
+
+Record one executed query: bumps the counters and, when DURATION is
+at least the slow threshold, prepends it to the slow-query log.
+*** =record-transact=
+
+: (record-transact metrics datom-count)
+
+Record one committed transaction carrying DATOM-COUNT datoms.
+
 * Package =kairos/migration=
 
 ** Functions
@@ -1611,8 +1886,8 @@ Return a list of migration names that have been applied to TRANSACTOR.
 
 : (apply-migration transactor migration)
 
-Apply MIGRATION to TRANSACTOR if it hasn't been applied already.
-Returns T if the migration was applied, NIL if it was already applied.
+Run MIGRATION against a private copy, then publish once. Returns NIL
+for an already applied migration. The callback must use the supplied writer.
 *** =apply-migrations=
 
 : (apply-migrations transactor migrations)
@@ -1677,6 +1952,61 @@ DESCRIPTION is a human-readable description.
 UP is a function (transactor) => void that applies the migration.
 DOWN is a function (transactor) => void that reverts it (optional).
 
+* Package =kairos/paging=
+
+** Classes
+*** =lazy-btree=
+
+A B-tree proxy whose root materializes from the block store on
+first access. Transparent: every B-tree entry point (LOOKUP, RANGE,
+INSERT, BULK-INSERT, EMPTY-P) begins by reading BTREE-ROOT, and the
+:AROUND method below loads the tree first. Writers produce ordinary
+in-memory trees, so a lazy tree is read-mostly: the evicted basis it
+came from stays cold until something reads it.
+
+** Generic functions
+*** =lazy-btree-block-id=
+
+: (lazy-btree-block-id object)
+
+/Undocumented: this exported symbol needs a docstring./
+
+** Functions
+*** =basis-evict=
+
+: (basis-evict basis store &key (cache-capacity 1024))
+
+Return a cold snapshot with four lazy roots and at most CACHE-CAPACITY
+cached child pages. Metadata and full-text candidates remain resident.
+*** =basis-loaded-p=
+
+: (basis-loaded-p basis)
+
+Whether every index root of BASIS has been loaded, independent of the LRU.
+*** =basis-shard=
+
+: (basis-shard basis cuts stores &key (cache-capacity 1024))
+
+Partition a full BASIS across one block store per entity range.
+CUTS are increasing lower bounds for the second and subsequent ranges.
+For example, '(100 200) routes 0..99, 100..199 and 200+ to three stores.
+Writes copy affected paths in memory. Call again to persist a new snapshot.
+*** =deserialize-btree=
+
+: (deserialize-btree octets)
+
+Rebuild a BTREE from SERIALIZE-BTREE's octets.
+*** =make-lazy-btree=
+
+: (make-lazy-btree block-id store &key (key-order :eavt) (cache (make-cache)))
+
+An unmaterialized BTREE proxy for BLOCK-ID in STORE.
+*** =serialize-btree=
+
+: (serialize-btree btree)
+
+BTREE as conspack octets: the key order plus the root node.
+
 * Package =kairos/peer=
 
 ** Classes
@@ -1731,9 +2061,14 @@ Return the block store backing PEER.
 Return the transactor associated with PEER for write-through, or NIL.
 
 ** Functions
+*** =make-memcached-cache=
+
+: (make-memcached-cache &key (host "127.0.0.1") (port 11211) (timeout 0.2))
+
+Opt in to plaintext Memcached on a trusted network. Never authoritative.
 *** =make-peer=
 
-: (make-peer &key storage cache transactor schema)
+: (make-peer &key storage cache transactor schema shared-cache)
 
 Create a new PEER backed by STORAGE and (optionally) a custom CACHE.
 If CACHE is not supplied, a default LRU cache of 4096 entries is used.
@@ -1803,6 +2138,61 @@ This pulls the latest basis token and any new index segments.
 
 The current peer, bound by CONNECT/WITH-DB.
 
+* Package =kairos/pool=
+
+** Classes
+*** =pool=
+
+A bounded pool of connections made by FACTORY. WITH-POOLED
+borrows one (reusing an idle live connection when possible) and
+returns it on exit; dead connections are dropped rather than
+returned.
+
+** Conditions
+*** =pool-exhausted=
+
+/Undocumented: this exported symbol needs a docstring./
+
+** Generic functions
+*** =pool-idle=
+
+: (pool-idle object)
+
+/Undocumented: this exported symbol needs a docstring./
+
+** Functions
+*** =borrow-connection=
+
+: (borrow-connection pool)
+
+Borrow a live connection or signal POOL-EXHAUSTED without waiting.
+*** =close-pool=
+
+: (close-pool pool)
+
+Close idle resources now and borrowed resources when they return.
+*** =make-pool=
+
+: (make-pool &key factory live-p (capacity 4) (close-fn (function close-resource)))
+
+Create a POOL: FACTORY makes connections, LIVE-P tests them,
+CAPACITY bounds live connections, CLOSE-FN disposes discarded resources.
+*** =return-connection=
+
+: (return-connection pool connection)
+
+Return a borrowed connection, closing it when dead or the pool is closed.
+
+** Macros
+*** =with-pooled=
+
+: (with-pooled (var pool) &body body)
+
+Run BODY with VAR bound to a connection borrowed from POOL. The
+connection is returned when BODY finishes, pro or error: dead
+connections are dropped by RETURN-CONNECTION itself, so a body that
+killed its connection costs nothing.
+
 * Package =kairos/query/compiler=
 
 ** Functions
@@ -1824,6 +2214,11 @@ with respect to SCHEMA.
 
 Signals QUERY-COMPILE-ERROR on unbound variables, unknown attributes,
 or other structural problems.
+*** =make-op-join=
+
+: (make-op-join &key ((:kind kind) nil) ((:left left) nil) ((:right right) nil) ((:join-vars join-vars) nil))
+
+/Undocumented: this exported symbol needs a docstring./
 *** =make-query-plan=
 
 : (make-query-plan &key ((:operations operations) nil) ((:variables variables) nil) ((:constants constants) nil))
@@ -1969,6 +2364,16 @@ Return the index type keyword of OP-SCAN: :EAVT, :AEVT, :AVET, or :VAET.
 : (op-scan-p object)
 
 Return T if OP is an OP-SCAN (index scan operation).
+*** =op-scan-v-max=
+
+: (op-scan-v-max instance)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =op-scan-v-min=
+
+: (op-scan-v-min instance)
+
+/Undocumented: this exported symbol needs a docstring./
 *** =op-scan-v-var=
 
 : (op-scan-v-var instance)
@@ -2004,6 +2409,11 @@ Return the hash table of constant bindings in QUERY-PLAN.
 : (query-plan-operations instance)
 
 Return the operation tree (OP-SCAN, OP-JOIN, etc.) of QUERY-PLAN.
+*** =query-plan-p=
+
+: (query-plan-p object)
+
+/Undocumented: this exported symbol needs a docstring./
 *** =query-plan-variables=
 
 : (query-plan-variables instance)
@@ -2086,7 +2496,7 @@ Slots:
   variables - Variables to keep.
 *** =op-scan=
 
-: (make-op-scan &key ((:kind kind) nil) ((:index-type index-type) :eavt) ((:attribute attribute) nil) ((:e-var e-var) nil) ((:a-var a-var) nil) ((:v-var v-var) nil) ((:variables variables) nil))
+: (make-op-scan &key ((:kind kind) nil) ((:index-type index-type) :eavt) ((:attribute attribute) nil) ((:e-var e-var) nil) ((:a-var a-var) nil) ((:v-var v-var) nil) ((:variables variables) nil) ((:v-min v-min) nil) ((:v-max v-max) nil))
 
 Index scan operation.
 Scans one of the four indexes for datoms matching a pattern.
@@ -2098,6 +2508,11 @@ Slots:
   a-var       - Variable or constant for attribute position.
   v-var       - Variable or constant for value position.
   variables   - List of variables this scan binds.
+  v-min       - Inclusive lower value bound for the scan, or NIL.
+  v-max       - Inclusive upper value bound for the scan, or NIL.
+                Set by predicate pushdown: a comparison on the scan's
+                value variable narrows the scan to [V-MIN, V-MAX]
+                through the AVET index. NIL means unbounded.
 *** =op-sort=
 
 : (make-op-sort &key ((:kind kind) nil) ((:input input) nil) ((:keys keys) nil))
@@ -2158,6 +2573,21 @@ Example:
 Parse, compile, plan, and execute a Datalog QUERY in one call.
 This is the convenience entry point; for repeated queries, use
 COMPILE-QUERY once and EXECUTE-PLAN many times.
+
+When STATS is not supplied it is derived from DB: per-attribute
+counts and value ranges from the basis statistics, unique attributes
+from the schema. The planner then orders joins and pushes predicates
+on real numbers.
+*** =explain-query=
+
+: (explain-query query &key db rules stats schema)
+
+Parse, compile, and optimize a Datalog QUERY, returning the plan
+instead of executing it: the operation tree the planner chose, with
+the join order, the selected indexes, and any pushed-down ranges.
+Takes the same arguments as EXECUTE-QUERY (the Q macro's :EXPLAIN T
+routes here), so an explained plan is exactly the plan that would
+run.
 *** =query-context-db=
 
 : (query-context-db instance)
@@ -2198,6 +2628,14 @@ Call FUNCTION on each row in STREAM.  Returns the number of rows processed.
 : (result-stream-next stream)
 
 Return the next batch of rows from STREAM, or NIL if exhausted.
+*** =stats-from-db=
+
+: (stats-from-db db)
+
+Build QUERY-STATS from DB (a basis or basis-view): per-attribute
+counts and min/max from the basis statistics table, unique attributes
+from the schema, total datoms as the sum of the per-attribute counts.
+NIL when DB carries nothing usable.
 
 ** Macros
 *** =with-query-context=
@@ -2231,6 +2669,9 @@ SLOT: generator - a closure that returns the next batch of rows, or NIL.
 
 Number of datoms fetched per segment read during execution.
 Larger values reduce round-trips but increase memory pressure.
+*** =*join-observer*=
+
+Optional per-query function of left row count, right row count and build side.
 
 * Package =kairos/query/parser=
 
@@ -2499,12 +2940,29 @@ Slots:
 * Package =kairos/query/planner=
 
 ** Functions
+*** =collect-scans=
+
+: (collect-scans op)
+
+All OP-SCAN leaves of a join tree, in tree order.
 *** =estimate-cardinality=
 
 : (estimate-cardinality op stats)
 
 Estimate the number of rows an operation will produce.
 Used by REORDER-JOINS to choose the smallest intermediate results.
+*** =estimate-filter-selectivity=
+
+: (estimate-filter-selectivity predicate input stats)
+
+Estimate the fraction of rows a comparison PREDICATE keeps, given
+the INPUT plan it filters. With attribute range statistics the
+estimate is the fraction of the value range the comparison covers;
+without them, 0.5 (the classic default).
+
+PREDICATE is (op var constant) or (op constant var); the variable
+must be bound as the value of some scan with a constant attribute
+for the statistics to apply.
 *** =estimate-selectivity=
 
 : (estimate-selectivity op stats)
@@ -2512,15 +2970,36 @@ Used by REORDER-JOINS to choose the smallest intermediate results.
 Estimate the selectivity of an OP-SCAN: the fraction of total datoms
 it will return.  A selectivity of 0.01 means the scan returns ~1% of
 all datoms.  Lower is better (more selective).
+
+With real statistics the estimate distinguishes: full scans (1.0),
+attribute-bound scans (cardinality / total), constant-value scans
+(1 / cardinality, or 1 / total for unique attributes), and range
+scans (the fraction of the attribute's value range the pushed
+predicate covers).
+*** =find-pushable-scan=
+
+: (find-pushable-scan op var)
+
+The first scan in OP's tree that binds VAR as its value with a
+constant attribute and a variable entity, or NIL. Those are the
+scans an AVET range can narrow: the range constrains attribute and
+value, so the entity must stay free and the attribute must be known.
+*** =make-query-stats=
+
+: (make-query-stats &key ((:attribute-cardinality attribute-cardinality) (make-hash-table :test (quote eq))) ((:attribute-range attribute-range) (make-hash-table :test (quote eq))) ((:unique-attributes unique-attributes) (make-hash-table :test (quote eq))) ((:total-datoms total-datoms) 0))
+
+/Undocumented: this exported symbol needs a docstring./
 *** =optimize-plan=
 
 : (optimize-plan plan &optional stats)
 
-Optimize a QUERY-PLAN by reordering joins and pushing down filters.
+Optimize a QUERY-PLAN by pushing predicates into scans, reordering
+joins, and estimating costs from real statistics when available.
 
 Returns a new plan with the same semantics but (hopefully) lower
 execution cost.  The optimization strategy is:
-  1. Push filters as deep into the plan as possible.
+  1. Push comparison predicates on a scan's value variable into the
+     scan itself as an AVET range (predicate pushdown).
   2. Reorder joins to be most-selective-first (greedy heuristic).
   3. Merge adjacent projections and distinct operations.
 *** =plan-cost=
@@ -2531,19 +3010,65 @@ Estimate the total cost of executing PLAN as a sum of per-operation
 costs.  Used to compare alternative plans produced by REORDER-JOINS.
 *** =push-down-filters=
 
-: (push-down-filters plan)
+: (push-down-filters ops)
 
-Move OP-FILTER operations as deep into PLAN as possible, so that
-filtering happens early rather than on large intermediate results.
+Push comparison predicates on a scan's value variable into the scan
+itself as an AVET range scan.
+
+A filter like (> ?age 30) over a plan containing the scan for
+(?p :person/age ?age) rewrites that scan to range bounds and (when
+the comparison is non-strict) disappears. Strict comparisons (< >)
+narrow the scan but keep the filter: the scan bounds are inclusive,
+so the boundary value needs the exact test. A scan is only rewritten
+when its entity is a variable and its attribute is constant: an
+AVET range constrains attribute and value, not entity.
+*** =query-stats-attribute-cardinality=
+
+: (query-stats-attribute-cardinality instance)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =query-stats-attribute-range=
+
+: (query-stats-attribute-range instance)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =query-stats-total-datoms=
+
+: (query-stats-total-datoms instance)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =query-stats-unique-attributes=
+
+: (query-stats-unique-attributes instance)
+
+/Undocumented: this exported symbol needs a docstring./
 *** =reorder-joins=
 
-: (reorder-joins plan stats)
+: (reorder-joins ops stats)
 
-Reorder joins in PLAN using a greedy most-selective-first heuristic.
-Returns a new plan with joins reordered.  The heuristic is:
-  1. Start with the most selective scan.
-  2. At each step, join with the scan that shares the most bound
-     variables and has the lowest estimated cardinality.
+Reorder every join tree in OPS so its scans execute
+most-selective-first.
+
+The greedy heuristic: start with the scan of smallest estimated
+cardinality, then repeatedly join with the scan sharing the most
+already-bound variables (ties broken by smallest cardinality), so each
+hash join builds on the smallest intermediate result. Inner hash
+joins over conjunctive patterns commute, so any order is semantically
+equivalent; only the cost changes.
+
+** Structures
+*** =query-stats=
+
+: (make-query-stats &key ((:attribute-cardinality attribute-cardinality) (make-hash-table :test (quote eq))) ((:attribute-range attribute-range) (make-hash-table :test (quote eq))) ((:unique-attributes unique-attributes) (make-hash-table :test (quote eq))) ((:total-datoms total-datoms) 0))
+
+Statistics about indexed attributes, used for cost estimation.
+
+Slots:
+  attribute-cardinality - Number of active datoms per attribute.
+  attribute-range       - Attr to (MIN . MAX) of its values, for the
+                         value types that compare (numbers, strings).
+  unique-attributes     - Set of attributes known to be unique.
+  total-datoms          - Total datom count in the database.
 
 ** Variables
 *** =*stats*=
@@ -2733,6 +3258,11 @@ key comparison (see kairos/datom:register-attribute-id).
 : (schema-attribute schema name)
 
 Return the ATTRIBUTE named NAME in SCHEMA, or NIL if not found.
+*** =schema-fingerprint=
+
+: (schema-fingerprint schema)
+
+Stable identity for WAL replay, independent of registration order and docs.
 *** =unregister-attribute=
 
 : (unregister-attribute schema name)
@@ -2831,6 +3361,9 @@ single-peer deployments.
 A block store that keeps blocks in an in-memory hash table.
 Suitable for testing and ephemeral databases.  Contents are lost when
 the Lisp image exits.
+*** =s3-block-store=
+
+/Undocumented: this exported symbol needs a docstring./
 
 ** Conditions
 *** =block-corruption=
@@ -2936,6 +3469,12 @@ exist.
 : (make-memory-block-store)
 
 Create a new empty MEMORY-BLOCK-STORE.
+*** =make-s3-block-store=
+
+: (make-s3-block-store bucket &key (prefix "kairos/") endpoint (runner (function aws-cli)))
+
+Use an existing BUCKET via AWS CLI v2. ENDPOINT selects an S3-compatible
+service. Use separate prefixes for distinct encryption keys.
 *** =verify-block=
 
 : (verify-block block-id data)
@@ -2977,59 +3516,99 @@ queries.  PBTREE-SNAPSHOT captures the current root for later
 historical querying.
 
 ** Generic functions
+*** =btree-bulk-insert=
+
+: (btree-bulk-insert btree pairs)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =btree-delete=
+
+: (btree-delete btree key)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =btree-empty-p=
+
+: (btree-empty-p btree)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =btree-insert=
+
+: (btree-insert btree key value)
+
+/Undocumented: this exported symbol needs a docstring./
 *** =btree-key-order=
 
 : (btree-key-order object)
 
 Return the key comparison function used by BTREE (e.g. #'lex-compare).
+*** =btree-lookup=
+
+: (btree-lookup btree key)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =btree-range=
+
+: (btree-range btree min max)
+
+/Undocumented: this exported symbol needs a docstring./
 *** =btree-root=
 
 : (btree-root object)
 
 Return the root node of BTREE.
+*** =load-node=
+
+: (load-node reference)
+
+Read one nonresident child without materializing its siblings.
 
 ** Functions
-*** =btree-bulk-insert=
+*** =btree-node-children=
 
-: (btree-bulk-insert btree pairs)
+: (btree-node-children instance)
 
-Insert a list of (KEY . VALUE) pairs into BTREE and return a new BTREE.
-Pairs are sorted internally.  More efficient than repeated BTREE-INSERT
-because it sorts once and builds leaf nodes in batches.
-*** =btree-delete=
+/Undocumented: this exported symbol needs a docstring./
+*** =btree-node-keys=
 
-: (btree-delete btree key)
+: (btree-node-keys instance)
 
-Remove KEY from BTREE and return a new BTREE.
-The original tree is unchanged.  Does not rebalance - for simplicity,
-deletion only removes from leaf nodes.  Rebalancing is deferred to
-compaction.
-*** =btree-empty-p=
+/Undocumented: this exported symbol needs a docstring./
+*** =btree-node-leaf-p=
 
-: (btree-empty-p btree)
+: (btree-node-leaf-p instance)
 
-Return T if BTREE has no entries.
-*** =btree-insert=
+/Undocumented: this exported symbol needs a docstring./
+*** =key-less-p=
 
-: (btree-insert btree key value)
+: (key-less-p k1 k2)
 
-Insert KEY → VALUE into BTREE and return a new BTREE.
-The original tree is unchanged.
-*** =btree-lookup=
+Return T if key K1 < K2.
+Keys are 4-element lists compared element-wise.
 
-: (btree-lookup btree key)
+Optimized fast path: when both first elements are fixnums (the common
+case for E, attribute-ID, and TX positions), compares them directly
+without type checks.  Falls back to full type-dispatching comparison
+for value positions (strings, symbols, etc.).
 
-Look up KEY in BTREE and return its value, or NIL if not found.
-*** =btree-range=
-
-: (btree-range btree min max)
-
-Return all (key . value) pairs in BTREE with keys in [MIN, MAX].
+NIL as an element is treated as less than any non-NIL value (wildcard
+lower bounds).  T as an element is treated as greater than any non-T
+value (wildcard upper bounds).
 *** =make-btree=
 
 : (make-btree &key (key-order :eavt))
 
 Create a new empty BTREE with the given KEY-ORDER.
+*** =make-internal-node=
+
+: (make-internal-node keys children)
+
+Create an internal node with KEYS (separator keys) and CHILDREN
+(child nodes).
+*** =make-leaf-node=
+
+: (make-leaf-node keys children)
+
+Create a leaf node with KEYS and CHILDREN (key→value pairs).
 *** =make-pbtree=
 
 : (make-pbtree &key (key-order :eavt))
@@ -3074,6 +3653,11 @@ Return all (key . value) pairs in PERSISTENT-BTREE with keys in
 Return the current root node of PERSISTENT-BTREE.
 The snapshot can be used to query the database as-of this point in
 time, even after further inserts have produced new roots.
+*** =resolve-node=
+
+: (resolve-node child)
+
+/Undocumented: this exported symbol needs a docstring./
 
 ** Structures
 *** =btree-node=
@@ -3195,8 +3779,8 @@ Tune this based on expected datom size and block size.
 Write-ahead log for transaction durability.
 
 The WAL is the durability primitive of the transactor.  Every
-transaction is appended to the WAL and fsync'd before being applied
-to indexes, so that a crash at any point leaves a recoverable log of
+transaction is appended to the WAL and fsync'd before being published
+to readers, so that a crash at any point leaves a recoverable log of
 all committed transactions.
 
 On startup, the transactor reads the WAL from the beginning, replays
@@ -3204,15 +3788,24 @@ each transaction into the indexes, and then begins appending new
 transactions at the end.
 
 When an encryption key is provided, records are encrypted at rest
-using AES-256-CTR + HMAC-SHA256 (authenticated encryption).  The
-on-disk format is unchanged: each record is still length-prefixed,
-but the record payload is the encrypted ciphertext instead of
-plaintext.
+using AES-256-CTR + HMAC-SHA256 (authenticated encryption). New
+frames carry a checked length and a protected schema fingerprint.
+Legacy length-prefixed frames remain readable.
+
+** Conditions
+*** =writer-busy=
+
+/Undocumented: this exported symbol needs a docstring./
 
 ** Generic functions
 *** =wal-encryption-key=
 
 : (wal-encryption-key object)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =wal-incomplete-p=
+
+: (wal-incomplete-p object)
 
 /Undocumented: this exported symbol needs a docstring./
 *** =wal-path=
@@ -3225,8 +3818,24 @@ Return the filesystem path of WAL's backing file.
 : (wal-position object)
 
 Return the byte offset of the next record to write in WAL.
+*** =wal-sync=
+
+: (wal-sync wal)
+
+Force pending WAL writes to disk (fsync).
 
 ** Functions
+*** =check-record-schema=
+
+: (check-record-schema record fingerprint)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =copy-wal-prefix=
+
+: (copy-wal-prefix path destination &key encryption-key)
+
+Copy verified complete frames from a torn WAL to a NEW file.
+Never modify the original. Keep the corresponding checkpoint with the copy.
 *** =make-wal=
 
 : (make-wal path &key encryption-key)
@@ -3256,10 +3865,16 @@ Return the transaction id of a TX-RECORD.
 Return the Unix timestamp (milliseconds) of a TX-RECORD.
 *** =wal-append=
 
-: (wal-append wal datoms)
+: (wal-append wal datoms &key (sync-p t) schema-id)
 
-Append a transaction (containing DATOMS) to WAL, fsync, and return
-a TX-RECORD with the assigned transaction id.
+Append a transaction (containing DATOMS) to WAL and return a
+TX-RECORD with the assigned transaction id.
+
+By default the record is fsync'd before returning: durability per
+transaction. With SYNC-P NIL the bytes are written and flushed to the
+OS but not fsync'd; the caller becomes responsible for calling
+WAL-SYNC before treating the transaction as durable. Group commit
+uses this to make N concurrent transactions pay a single fsync.
 *** =wal-close=
 
 : (wal-close wal)
@@ -3270,23 +3885,19 @@ Close the WAL file.  Subsequent appends will signal an error.
 : (wal-read wal)
 
 Read all TX-RECORDs from WAL, from the beginning.
-Returns a list of TX-RECORDs in commit order.
+Returns a list of complete TX-RECORDs in log order and a second value
+indicating an incomplete final frame. This is not a publication barrier.
 *** =wal-read-from=
 
 : (wal-read-from wal position)
 
 Read TX-RECORDs from WAL starting at byte offset POSITION.
 Used for peer catch-up and incremental recovery.
-*** =wal-sync=
-
-: (wal-sync wal)
-
-Force pending WAL writes to disk (fsync).
 
 ** Structures
 *** =tx-record=
 
-: (make-tx-record &key ((:id id) 0) ((:datoms datoms) (vector)) ((:timestamp timestamp) 0))
+: (make-tx-record &key ((:id id) 0) ((:schema-id schema-id) nil) ((:datoms datoms) (vector)) ((:timestamp timestamp) 0))
 
 A single transaction record in the WAL.
 ID is a monotonically increasing transaction id.  DATOMS is a vector of
@@ -3302,10 +3913,11 @@ A database basis: an immutable snapshot of the database at a specific
 transaction.  The transactor publishes a new basis after each committed
 transaction; peers read from the latest published basis.
 
-A basis is identified by its TX-ID and contains the four indexes and
-the schema as of that transaction.  The indexes contain ALL datoms -
-both assertions (added-p=t) and retractions (added-p=nil) - so that
-time-travel views can be constructed without copying data.
+A basis is identified by its TX-ID and contains the four indexes, the
+schema, and the per-attribute statistics as of that transaction.  The
+indexes contain ALL datoms - both assertions (added-p=t) and
+retractions (added-p=nil) - so that time-travel views can be
+constructed without copying data.
 *** =basis-view=
 
 A filtered view of a basis for time-travel queries.
@@ -3331,12 +3943,15 @@ retractions) and publishes a BASIS-VIEW that filters to only active
 datoms.  DB-HISTORY exposes the full basis; DB-AS-OF and DB-SINCE
 create filtered views.
 
-In a multi-process deployment, only one transactor holds the lease at
-a time.  ACQUIRE-LEASE and RELEASE-LEASE manage leadership; if the
-lease expires, another transactor can take over and recover from the
-WAL.
+ACQUIRE-LEASE and RELEASE-LEASE are local bookkeeping. An open WAL
+holds a filesystem writer lock independent of these leases.
 
 ** Generic functions
+*** =basis-fulltext=
+
+: (basis-fulltext object)
+
+/Undocumented: this exported symbol needs a docstring./
 *** =basis-indexes=
 
 : (basis-indexes object)
@@ -3347,6 +3962,11 @@ Return the hash table of index objects (EAVT, AEVT, AVET, VAET) in BASIS.
 : (basis-schema object)
 
 Return the SCHEMA object associated with BASIS.
+*** =basis-stats=
+
+: (basis-stats object)
+
+/Undocumented: this exported symbol needs a docstring./
 *** =basis-tx-id=
 
 : (basis-tx-id object)
@@ -3382,6 +4002,11 @@ Return the current published database BASIS of TRANSACTOR (the latest committed 
 : (transactor-full-db object)
 
 Return the full internal BASIS of TRANSACTOR (including uncommitted state).
+*** =transactor-group-commit-p=
+
+: (transactor-group-commit-p object)
+
+/Undocumented: this exported symbol needs a docstring./
 *** =transactor-lease=
 
 : (transactor-lease object)
@@ -3392,6 +4017,11 @@ Return the current lease object of TRANSACTOR, or NIL if none held.
 : (transactor-lease-holder-id object)
 
 Return the unique identifier of TRANSACTOR used to distinguish lease holders.
+*** =transactor-next-entity-id=
+
+: (transactor-next-entity-id object)
+
+/Undocumented: this exported symbol needs a docstring./
 *** =transactor-schema=
 
 : (transactor-schema object)
@@ -3417,6 +4047,14 @@ If the existing lease has expired, this function takes over the lease
 (lease expiry and takeover).  After takeover, the transactor replays
 the WAL to recover any transactions committed by the previous holder
 that may not have been visible.
+*** =add-tx-listener=
+
+: (add-tx-listener transactor function)
+
+Call FUNCTION with (TX-ID DATOMS VIEW) after every committed
+transaction, outside every lock: reactive applications, cache
+invalidation, audit trails. Listener errors are contained: they
+print and never break the commit. Returns FUNCTION.
 *** =apply-transaction=
 
 : (apply-transaction basis datoms tx-id)
@@ -3514,6 +4152,31 @@ Return the transaction id of the most recent transaction in BASIS.
 
 Return a database view of BASIS containing only datoms asserted
 after TX-ID.  Useful for incremental queries and change feed.
+*** =fold-into-fulltext=
+
+: (fold-into-fulltext index datoms)
+
+Keep historical candidates until excision. Search verifies visibility
+in the requested view. Copy touched dictionaries once; posting lists
+are immutable and share tails with earlier snapshots.
+*** =fold-into-stats=
+
+: (fold-into-stats stats datoms)
+
+Return a new stats table with DATOMS folded into STATS, which is
+left untouched (bases are immutable; the copy is O(attributes)).
+Assertions update the count and the min/max range; retractions only
+decrement the count, leaving the range as a monotone approximation.
+*** =fulltext-search=
+
+: (fulltext-search view words &key (attribute nil))
+
+Entities whose ATTRIBUTE value (any indexed attribute when NIL)
+contains every word in WORDS (a string or list, tokenized like the
+index). Works on any view: the index nominates candidates, then each
+candidate is confirmed against the datoms VISIBLE in the view, so an
+as-of search finds only the words asserted by then (the index itself
+carries no transaction ids).
 *** =lease-expired-p=
 
 : (lease-expired-p transactor)
@@ -3532,7 +4195,7 @@ Return the number of seconds remaining on the current lease, or 0
 if no lease or it has expired.
 *** =make-basis=
 
-: (make-basis &key tx-id indexes schema)
+: (make-basis &key tx-id indexes schema stats fulltext)
 
 Create a new BASIS.
 *** =make-basis-view=
@@ -3542,16 +4205,25 @@ Create a new BASIS.
 Create a BASIS-VIEW over SOURCE.
 *** =make-transactor=
 
-: (make-transactor &key wal schema)
+: (make-transactor &key wal schema (group-commit t))
 
 Create a new TRANSACTOR with the given WAL and SCHEMA.
 On creation, the transactor reads the WAL and replays all committed
 transactions to rebuild the in-memory indexes.
+
+GROUP-COMMIT (default T) batches concurrent submissions so the whole
+batch pays a single WAL fsync; NIL keeps the original per-transaction
+fsync path.
 *** =release-lease=
 
 : (release-lease transactor)
 
 Release the leadership lease held by TRANSACTOR, if any.
+*** =remove-tx-listener=
+
+: (remove-tx-listener transactor function)
+
+Remove FUNCTION from TRANSACTOR's transaction listeners.
 *** =renew-lease=
 
 : (renew-lease transactor)
@@ -3563,21 +4235,35 @@ Returns T if renewed, NIL if the transactor doesn't hold the lease.
 : (replay-wal transactor)
 
 Read the WAL and replay all transactions into the indexes.
+*** =resolve-tempids=
+
+: (resolve-tempids transactor datoms)
+
+Allocate real entity ids for every tempid in DATOMS (a list or
+vector), rewriting both entity positions and :db.type/ref VALUES that
+name a tempid. Returns the new datom list and an alist of
+(tempid . allocated-id). Runs under the transactor lock: the
+allocation counter is monotonic and call-ordered.
+*** =tempid-p=
+
+: (tempid-p x)
+
+Whether X is a temporary entity id: a string, keyword, or symbol
+standing in for an entity the transactor will allocate. Datomic's
+tempid idiom: hand the placeholder to MAKE-DATOM and let TRANSACT
+resolve it, returning the mapping as its second value.
+*** =tokenize-string=
+
+: (tokenize-string s)
+
+Lowercase words of S: split on non-alphanumeric characters.
 *** =transact=
 
 : (transact transactor datoms)
 
-Apply DATOMS (a sequence of DATOMs) as a single atomic transaction.
-
-The transaction is:
-  1. Validated against the schema (type checking, cardinality).
-  2. Appended to the WAL and fsync'd for durability.
-  3. Applied to all four indexes.
-  4. Published as the new database basis.
-
-Returns the new database basis.  Signals TRANSACTION-CONFLICT (with a
-RETRY-TRANSACTION restart) if the transaction conflicts with another
-that committed first.
+Validate and commit DATOMS. Return this transaction's view and tempid map.
+Concurrent submissions may share a WAL sync, but no view is published
+before that sync succeeds. On an uncertain WAL error reopen before retrying.
 *** =transactor-leader-p=
 
 : (transactor-leader-p transactor)
@@ -3619,6 +4305,29 @@ Return all active datoms referencing ENTITY-ID in VIEW.
 : (view-lookup-value view attribute value)
 
 Return all active datoms whose ATTRIBUTE equals VALUE in VIEW.
+*** =view-pull=
+
+: (view-pull view e &optional (pattern :*))
+
+The Pull API: E's attributes as a plist, shaped by PATTERN.
+
+PATTERN is :* (every attribute, flat; a one-element list (:*) is the
+same thing, for nesting) or a list of specs:
+  attribute              - include its value (bare for :card-one)
+  (attribute . sub)      - follow each ref value, recursively pulling
+                           sub
+  :ns/_attr              - reverse ref: the entities referencing E,
+                           pulled with :* each
+Works on any view: an as-of pull returns the data as it stood then.
+*** =view-range-avet=
+
+: (view-range-avet view attribute v-min v-max)
+
+Return all active datoms with ATTRIBUTE and values in the inclusive
+[V-MIN, V-MAX] in VIEW. The predicate-pushdown path: a comparison
+predicate on a scan's value variable becomes this range scan, which
+skips every datom outside the range instead of filtering after the
+join.
 *** =view-range-eavt=
 
 : (view-range-eavt view e-min e-max)
@@ -3674,6 +4383,12 @@ A wire protocol server that exposes a transactor over TCP.
 Remote peers can connect to submit transactions, execute queries, and
 sync their basis.
 
+START-SERVER accepts connections on a dedicated thread and handles
+each connection on its own thread, so concurrent clients query in
+parallel (the immutable data model makes the read path lock-free).
+STOP-SERVER releases the listening port. Idle handlers exit at their
+read deadline or on the next request, even after a restart.
+
 When TLS is configured, connections are encrypted.  When an auth
 provider is configured, clients must authenticate before performing
 any operation.
@@ -3682,6 +4397,21 @@ any operation.
 *** =wire-server-auth-provider=
 
 : (wire-server-auth-provider object)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =wire-server-metrics=
+
+: (wire-server-metrics object)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =wire-server-result-cache=
+
+: (wire-server-result-cache object)
+
+/Undocumented: this exported symbol needs a docstring./
+*** =wire-server-result-cache-capacity=
+
+: (wire-server-result-cache-capacity object)
 
 /Undocumented: this exported symbol needs a docstring./
 *** =wire-server-running-p=
@@ -3701,8 +4431,9 @@ Return T if WIRE-SERVER is currently accepting connections.
 : (accept-and-handle server)
 
 Accept one connection and handle requests until the client
-disconnects, then close.  This is a blocking call.  For concurrent
-handling, call this in a loop (optionally in separate threads).
+disconnects, then close.  This is a blocking call, run in the caller's
+thread; it does NOT spawn a connection thread (START-SERVER's
+acceptor does that).  Kept for single-connection and manual use.
 Returns NIL when the server socket has been closed.
 *** =client-connect=
 
@@ -3774,7 +4505,7 @@ When TLS is T, the connection uses TLS.  When AUTH-ID and AUTH-SECRET
 are provided, the client authenticates on connect.
 *** =make-wire-server=
 
-: (make-wire-server transactor &key schema rules host port tls auth-provider)
+: (make-wire-server transactor &key schema rules host port tls auth-provider (idle-timeout 60) (result-cache-capacity 256) metrics)
 
 Create a WIRE-SERVER backed by TRANSACTOR.
 SCHEMA is used for query compilation.  RULES is the rule database.
@@ -3788,12 +4519,36 @@ When either is NIL, the corresponding security feature is disabled.
 : (start-server server)
 
 Start the wire SERVER listening on its configured host:port.
-Returns the server.  Call STOP-SERVER to shut it down.
+
+Spawns an acceptor thread that accepts connections until the server
+stops, handling each connection on its own thread.  Returns the
+server. Call STOP-SERVER for a bounded drain before restarting.
 *** =stop-server=
 
 : (stop-server server)
 
-Stop the wire SERVER and close its listening socket.
+Stop the wire SERVER: stop accepting, then wait a bounded time for
+connection handlers to exit on their own and abandon any that remain.
+
+Why no socket operations and no joins here: iolib blocking reads
+hardcode an infinite wait and cannot be interrupted from another
+thread (neither close nor shutdown wakes the poll, and the closed
+descriptor can be reused by the OS under the sleeping poll, hanging
+it forever). So STOP-SERVER never touches a client socket. Handlers
+exit themselves: the running check at the top of their request loop
+refuses the next request, and a disconnecting client ends them with
+EOF. Idle reads have a deadline enforced by the handler thread.
+The listening socket IS closed here: the
+acceptor exits through the poke connection below and the loop
+condition, and the port is released synchronously.
+
+Returns the SERVER; it can be started again with START-SERVER.
+*** =write-admin-report=
+
+: (write-admin-report server path)
+
+Write a standalone, read-only HTML snapshot to a new PATH.
+Samples storage and server metrics separately. Does not expose query text.
 
 ** Variables
 *** =*default-host*=

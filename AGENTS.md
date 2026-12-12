@@ -20,8 +20,12 @@ via the `github-parenworks` SSH alias. Owner: Glenn. AGPL-3.0.
 
 - Load: `sbcl --non-interactive --eval '(push #p"~/SourceCode/kairos/" asdf:*central-registry*)' --eval '(ql:quickload :kairos)'`
 - Full test suite: load `:kairos/tests` then `(fiveam:run! :kairos)`.
-  1,020 checks after the Phase 12 reliability pass; keep README.org and
+  1,079 checks after the Phase 12 reliability pass; keep README.org and
   TODO.org updated when it changes.
+- Run `python3 tools/crash-check.py` after WAL, recovery or rotation
+  changes. It uses disposable child processes, not real power loss.
+- New v2 snapshots and WAL frames are not readable by old binaries.
+  Preserve legacy read coverage and use fresh restore destinations.
 - A quick API smoke test pattern lives in the conversation history:
   connect with `:schema`, transact, query with `:in (:as-of N)`.
 

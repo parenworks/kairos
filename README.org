@@ -135,25 +135,46 @@ engine.
 
 =kairos:connect= takes a WAL filename, not a directory. Use a unique
 basename for each database: =mydb.log= and =mydb.wal= both resolve to
-=mydb.ckpt=. Open only one writer per database, including across
-processes. Submit concurrent work to that one transactor.
+=mydb.ckpt=. An open WAL holds an exclusive advisory lock on the
+sibling =mydb.kairos-lock= until close, including during rotation.
+Never remove or replace that lock file. Submit concurrent work to one
+transactor. This requires a local filesystem with working flock, fsync
+and atomic rename. It is not a distributed lease or consensus protocol.
 
 Pass the original =:schema= on reopen. A checkpoint can supply it,
 but the WAL alone does not record cardinalities. Opening a nonempty
 WAL through CONNECT without a schema or checkpoint signals an error.
+New transactor records include a schema fingerprint. Mismatched
+declarations are rejected before replay. Use =apply-migration=, not
+in-place schema edits. A migration runs on a private copy and publishes
+one checkpoint, not a sequence of individually visible writes.
 
 If a WAL write or sync fails, the writer stops accepting writes.
 Close and reopen, then check the recovered state before retrying.
 A complete record may have reached disk even if the caller saw an
 error. A partial final frame leaves the complete prefix readable but
 blocks appends and rotation. Preserve the files before manual recovery.
+With the writer closed, use =kairos/storage/wal:copy-wal-prefix= to
+copy the complete frames to a new file. This is not an in-place repair:
+
+#+begin_src lisp
+(kairos/storage/wal:copy-wal-prefix "mydb.log" "recovered.log")
+#+end_src
+
+Supply =:encryption-key= for encrypted data. Copy the matching
+=mydb.ckpt= to =recovered.ckpt= if present. Verify the recovered copy
+against known transactions before switching to it. A checksum error in
+a complete frame is not a torn tail and cannot be skipped by this tool.
 
 Pool capacity includes idle, borrowed and opening connections.
 =kairos/pool:pool-exhausted= signals immediately at capacity. Use
 =kairos/pool:close-pool= to close idle connections and retire the
-others on return. STOP-SERVER releases the port, but idle wire handlers
-may remain blocked until their client sends data or disconnects.
-They cannot serve a new request after restart.
+others on return. STOP-SERVER releases the port. An idle or partial
+request expires after =:idle-timeout= seconds (default 60), measured
+from the start of each frame. This is not a query or commit timeout.
+=kairos/wire:write-admin-report= takes a server and an unused HTML
+filename. Open the resulting offline report to inspect the writer,
+storage, traffic, cache and slow-query timings without query text.
 
 * Security
 
@@ -163,8 +184,11 @@ Kairos supports two layers of cryptographic protection:
 
 The WAL and block store can be transparently encrypted using
 AES-256-CTR with HMAC-SHA256 authentication (encrypt-then-MAC).
-Checkpoint files are plaintext even when WAL encryption is enabled.
-Protect checkpoints, backups and exports separately.
+Pass =:encryption-key= to CONNECT or WITH-DB to encrypt new WAL records,
+checkpoints and backups. Version 1 checkpoints are plaintext and are
+not automatically rewritten. Protect those files and exports separately.
+Keep the same key available for recovery. Unencrypted version 2 snapshots
+and new WAL frames have SHA-256 integrity checks, not authentication.
 
 #+begin_src lisp
 ;; Load the crypto module
@@ -268,9 +292,52 @@ Rotation holds the writer lock and syncs a replacement checkpoint
 and its directory before replacing the WAL. For a file-level backup,
 stop writes, close the database and preserve the checkpoint and WAL
 together, plus any external block store. Test recovery on a separate
-copy. The v1 BACKUP-TO-FILE format requires a complete WAL starting
-at transaction 1. It refuses a rotated log rather than silently
-omitting checkpointed transactions.
+copy. New rotated logs record their minimum checkpoint transaction
+even when no subsequent writes exist. An absent or older checkpoint
+then stops recovery instead of silently returning an empty database.
+
+** Backups and upgrades
+
+Version 2 backups capture the committed basis, including schema,
+retractions and transactions after rotation. They work in memory too.
+Use an unused WAL basename and a fresh block directory for restores.
+
+#+begin_src lisp
+(kairos/backup:backup-to-file *tx* "archive.kdb" :block-store *store*)
+(multiple-value-bind (restored blocks)
+    (kairos/backup:restore-from-file "archive.kdb"
+      :wal-path "restore/tasks.log" :block-store-dir "restore/blocks/")
+  (declare (ignore blocks))
+  (unwind-protect (kairos/transactor:db-basis restored)
+    (kairos/storage/wal:wal-close (kairos/transactor:transactor-wal restored))))
+#+end_src
+
+Encrypted backups inherit the WAL key unless another key is supplied.
+Restore them with =:encryption-key=. Checkpoints and backups currently
+encode the snapshot in memory. Budget for this before large rotations.
+Legacy WAL records, v1 checkpoints and complete v1 archives are readable.
+They lack the newer integrity metadata. A v1 backup made after rotation
+may already be missing history. Validate it against an independent copy.
+Older binaries cannot read the new formats. Keep a verified pre-upgrade
+copy and never alternate old and new writers.
+
+** Optional storage
+
+=kairos/paging:basis-shard= takes a full basis, a list of increasing
+entity cut points and one block store per range. With cuts ='(100 200)=,
+entity 100 belongs to the second store. Entity lookups route directly;
+secondary index scans merge sorted results. This is a single-writer
+snapshot layout. Repartition explicitly after recovery.
+
+=kairos/storage/block:make-s3-block-store= uses a recent AWS CLI v2
+with conditional PutObject support, an existing bucket and an optional
+=:prefix= or =:endpoint=. Use separate prefixes per encryption key.
+The contract tests simulate AWS CLI responses, not a live S3 service.
+
+Pass =:shared-cache (kairos/peer:make-memcached-cache)= to MAKE-PEER
+for optional plaintext block caching on trusted networks. Shared hits
+are hash checked. Misses, timeouts and corrupt cached values fall back
+to storage. Do not use it for confidential data.
 
 See =docs/API.org= for the full =kairos/checkpoint= API reference.
 
@@ -339,16 +406,19 @@ the generated reference, so the gap is always visible.
 
 * Dependencies
 
-- SBCL (recommended) or another modern CL implementation
+- SBCL on Linux (the WAL uses SBCL file descriptors and POSIX calls)
 - ASDF 3+
 - bordeaux-threads, ironclad, cl-ppcre, iolib, cl-conspack, babel,
   ieee-floats, cl-fad, sb-posix, cl+ssl
 
 * Status
 
-Kairos is experimental. The Phase 12 reliability pass has 1,020
-passing FiveAM checks. See =TODO.org= for verification and open
-work, including power-loss testing and checkpoint-aware backups.
+Kairos is experimental. The Phase 12 reliability pass has 1,079
+passing FiveAM checks. See =TODO.org= for verification and limits.
+Run =python3 tools/crash-check.py= for isolated process interruption
+and simulated lost writes. For the concurrent task benchmark run
+=sbcl --non-interactive --load tools/project-workload.lisp=.
+The workload uses UIOP's temporary directory, often a RAM filesystem.
 
 * Acknowledgments
 

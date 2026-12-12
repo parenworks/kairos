@@ -4,17 +4,11 @@
 
 * Project status
 
-Kairos is **feature-complete** through Phase 8.  All core layers
-(datom, storage, indexes, transactor, query, peer/API) are fully
-implemented, tested, and documented.  All previously-deferred items
-(lease expiry/takeover, aggregates, streaming results, segment
-fetching, thread-safe cache) are now implemented.  Phase 8 added GC
-tuning, a wire protocol for remote peers, backup/restore utilities,
-and schema migration tooling.  Phase 9 added performance
-optimizations (7.6x query, 1.5x write).  Phase 10 added security
-features: encryption at rest, TLS, authentication, and authorization.
+Kairos is experimental. The supported durability model is a single
+writer on a local filesystem. Phase 12 records the current evidence
+and remaining verification work. Earlier phase counts are historical.
 
-**Total: 668 checks, 0 failures (100%)**
+**Current: 1,079 checks, 0 failures, 0 skips.**
 
 * Phase 1: Core data model [3/3] - COMPLETE
 
@@ -241,7 +235,7 @@ key comparison).
 
 **Phase 9 results: 611 checks, 0 fail.  Query 7.6×, Write 1.5× faster.**
 
-* Phase 10: Production hardening [7/8]
+* Phase 10: Production hardening [continued in Phases 11 and 12]
 
 Priority order for commercial deployment.  The index layer is fast
 enough for production; these items address the infrastructure gaps
@@ -281,23 +275,12 @@ The WAL and block store currently write plaintext to disk.
   - Decrypt on block read
   - =ENCRYPTED-BLOCK-STORE= wrapper for any backend
 
-** P3 - Multi-threaded read serving [0/3]
-Biggest performance win available.  The persistent/immutable data
-model means multiple threads can read from the same B-tree with zero
-contention - no locks needed because data never changes.
-
-- [ ] Thread-per-connection for wire server
-  - Spawn a thread per accepted connection (or use a thread pool)
-  - Concurrent query execution across cores
-  - Graceful shutdown: drain connections before stopping
-- [ ] Verify read-path thread safety
-  - B-tree reads are already lock-free (immutable data)
-  - Cache has a mutex (already thread-safe)
-  - Audit for any mutable state in the read path
-- [ ] GC tuning for concurrent allocation
-  - SBCL stop-the-world GC may pause all threads
-  - Tune =dynamic-space-size= and GC trigger thresholds
-  - Consider =genctx= generation context for reduced pause times
+** P3 - Multi-threaded read serving [3/3]
+- [X] Thread-per-connection, bounded shutdown drain and request deadlines.
+- [X] Exercise concurrent snapshot readers, synchronize the attribute
+      registry and memory block table, verify cached bytes against block IDs.
+- [X] Compare GC triggers under a concurrent task workload. Keep SBCL
+      defaults pending evidence of a repeatable improvement (Phase 12).
 
 ** P4 - WAL compaction / checkpointing [2/2] - COMPLETE
 The WAL grows forever.  After millions of transactions, startup (WAL
@@ -317,15 +300,15 @@ replay) becomes slow.  Need periodic checkpointing.
   - =CHECKPOINT-AND-TRUNCATE= combines both in one call
   - Next tx-id preserved across truncation
 
-** P5 - Connection pooling + operational improvements [0/3]
-- [ ] Connection pooling for wire clients
+** P5 - Connection pooling + operational improvements [3/3]
+- [X] Connection pooling for wire clients
   - Pool of persistent connections per peer
   - Avoid per-query connect/disconnect overhead
-- [ ] Query result caching
+- [X] Query result caching
   - Cache query results keyed by (query-form, basis-tx-id)
   - Invalidate on new transaction
-- [ ] Monitoring and observability
-  - Metrics export (query latency, throughput, cache hit rate)
+- [X] Monitoring and observability
+  - Metrics snapshot (mean query latency, counts, cache hit rate)
   - Query logging with slow-query detection
   - Health check endpoint
 
@@ -351,14 +334,24 @@ WAL compaction implemented:
   only post-checkpoint WAL records
 - =MAYBE-ROTATE-WAL= auto-checkpoints when WAL exceeds max size
 
-* Backlog (not yet scheduled)
+* Backlog and scope
 
-- S3 block store backend
-- Memcached integration for shared peer cache
-- Multi-transactor coordination (distributed lease)
-- Query statistics collection and adaptive planning
-- Web admin UI
-- Crux/XTDB compatibility layer (optional)
+- [X] S3 block store adapter (Phase 11 P7). Live service validation open.
+- [X] Optional shared Memcached peer cache with digest checks and
+      storage fallback. Loopback protocol fixture verified binary hits,
+      misses and corrupt-value fallback, not a live Memcached deployment.
+- [X] Query statistics and adaptive execution: statistics inform join
+      order; runtime cardinalities bound hash key allocation. Bind
+      =kairos/query/executor:*join-observer*= for actual join counts.
+- [X] Read-only web administration report via WRITE-ADMIN-REPORT.
+      Tested at 390 and 1366 pixels in headless Chromium. Not a live
+      control panel. No database contents, forms or listener added.
+- [ ] Multi-transactor coordination: choose a consensus service and
+      storage fencing mechanism, then test partition and stale-leader
+      writes. A local advisory lock does not provide distributed fencing.
+- [ ] Optional Crux/XTDB compatibility: decide between Crux/XTDB 1.x
+      Datalog and XTDB 2.x SQL/XTQL, including valid-time semantics.
+      Kairos transaction time alone is not a bitemporal API.
 
 * Phase 11: roadmap (agreed 2026-12-12)
 
@@ -387,8 +380,8 @@ model.  Smallest change, biggest write-path win; do first.
       batch under the transactor lock
 - [X] Validation in the submitting thread (restarts stay interactive);
       re-validation in the leader catches schema races inside a batch
-- [X] Basis views republished per transaction (full-db AND db slots),
-      so peers syncing through TRANSACTOR-DB stay correct
+- [X] Private basis views per transaction. Publish the batch head
+      after WAL sync; each caller receives its own transaction view.
 - [X] MAKE-TRANSACTOR :GROUP-COMMIT NIL keeps the direct path
 - [X] Tests: single-threaded, 8-thread concurrency (unique consecutive
       tx-ids, one WAL record each, final basis complete), durability
@@ -415,9 +408,9 @@ lock-free.  Unlocks: OLTP read scaling AND parallel analytics scans
       reads EOF cleanly; cross-thread shutdown and close both hang
       the reader, and close can hang it FOREVER when the OS reuses
       the fd under the sleeping poll). Handlers exit themselves at
-      the running check on their next request or on EOF; stop drains
-      with a bounded wait and abandons what remains (doomed,
-      harmless). The acceptor exits through a poke connection plus
+      the running check on their next request, on EOF or at their
+      own read deadline; stop drains with a bounded wait.
+      The acceptor exits through a poke connection plus
       the loop condition, and the listener port is released
       synchronously.
 - [X] ACCEPT-AND-HANDLE kept for single-connection manual use; the
@@ -532,7 +525,7 @@ Datalog is the much later, ambitious variant.
 
 **Phase 11 P6 results: 871 checks, 0 fail.**
 
-** P7: scale-out [PARTIAL: paged segments + excision done]
+** P7: scale-out [local partitions and optional storage adapters]
 
 - [X] Paged segments (KAIROS/PAGING): BASIS-EVICT stores B-tree
       nodes as verified content-addressed pages. Roots load on first
@@ -540,15 +533,16 @@ Datalog is the much later, ambitious variant.
 - [X] History excision (KAIROS/EXCISION): EXCISE-HISTORY-BEFORE
       builds a baseline at the cutoff, retaining later changes and
       the original head; stats and fulltext re-fold over the survivors
-- [ ] S3 block backend: the generic BLOCK-STORE protocol already
-      accepts a new backend (GET/PUT/EXISTS/DELETE/LIST); an S3
-      implementation is HTTP plumbing over the existing interface
-- [ ] Sharding by entity-id range: deferred to the TUI application,
-      where real access patterns will shape the partitioning
+- [X] S3 block backend: AWS CLI v2 transport for GET, conditional
+      PUT, HEAD, LIST and DELETE. Tested offline with an injected runner.
+- [X] BASIS-SHARD partitions snapshots by entity range under one
+      transactor. Route EAVT reads, merge secondary indexes and copy
+      affected paths on writes. Partition layout is not persisted by
+      checkpoint recovery. This is not distributed transaction support.
 
 **Phase 11 P7 (first half) results: 888 checks, 0 fail.**
 
-* Phase 12: correctness and reliability [IN PROGRESS]
+* Phase 12: correctness and reliability [local pass verified]
 
 - [X] Public WAL persistence and explicit :memory mode. Restore
       schema from checkpoints, counters, search and statistics.
@@ -564,14 +558,42 @@ Datalog is the much later, ambitious variant.
       SBCL runs each passed 1,020 checks with no failures or skips.
       Separate model check (seed 214): 400 transactions, 24 entities,
       16 reopens, eight rotations and 9,600 matching historical states.
-- [ ] Test process death and power loss at WAL and rename boundaries.
-      Add integrity checks for plaintext records and a torn-tail repair tool.
-- [ ] Add checkpoint-aware backup and restore. Version 1 refuses
-      incomplete WAL archives. Checkpoints are not encrypted.
-- [ ] Enforce exclusive writer ownership across processes and persist
-      schema identity for independent WAL replay.
-- [ ] Bound idle wire handler lifetime and measure memory, write latency
-      and recovery time against application-sized workloads.
+- [X] =python3 tools/crash-check.py=: competing writer, 13 process
+      interruptions and four simulated lost-write prefixes. Check the
+      entire transaction, historical state and the next append or
+      read-only refusal after a torn final frame.
+- [X] SHA-256 checks on new plaintext frames, protected rotation
+      floor, checked lengths and non-destructive COPY-WAL-PREFIX.
+- [X] Version 2 checkpoints and full-history backups share checked
+      encoding. Inherit WAL encryption. Verify restore and next write,
+      refuse nonempty restore targets and retain legacy readers.
+- [X] Hold a stable local writer lock through rotation. Check schema
+      fingerprints on replay. Migrate privately, checkpoint, then publish.
+- [X] Expire idle and partial request reads. Measure a task workload
+      with four readers and a writer using =tools/project-workload.lisp=.
+
+** Local measurements
+
+SBCL 2.6.11 on Btrfs, 2,000 tasks in 40 projects, 8,000 initial datoms,
+20 bulk transactions, one checkpoint and 500 synced status changes.
+Each row is a single run, not a performance guarantee. Dynamic space
+is whole-image usage after recovery and full GC, not database size.
+
+| GC trigger (bytes) | Write p50/p95/p99 (us) | GC during writes (us) | Recovery (ms) | Dynamic bytes |
+| 53687091 (default) |          837/1402/1593 |                     0 |        52.864 |      73476496 |
+|            8388608 |          891/1379/1513 |                  3570 |        56.055 |      76666256 |
+|          134217728 |          882/1214/1525 |                     0 |        52.316 |      72385296 |
+
+** Verification still open
+
+- [ ] Actual power-loss testing in an isolated VM or storage fault rig.
+      Process termination does not discard OS caches. Test directory
+      entry loss and storage write ordering independently of process death.
+- [ ] Exercise S3 against a dedicated disposable bucket and Memcached
+      against a real daemon. No cloud operations were run by the suite.
+
+**Phase 12 results: 1,079 checks in each of three fresh SBCL runs,
+0 failed, 0 skipped.**
 
 ** North star: a gilt-style TUI project management application
 
