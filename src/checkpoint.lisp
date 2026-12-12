@@ -227,35 +227,28 @@ scratch.
 SCHEMA (if provided) overrides the checkpoint's schema; otherwise the
 checkpoint's schema is used (or an empty schema if no checkpoint)."
   (let* ((ckpt-path (checkpoint-path wal-path))
-         (wal (kairos/storage/wal:make-wal wal-path :encryption-key encryption-key))
          (ckpt (when (checkpoint-exists-p wal-path)
-                 (load-checkpoint ckpt-path))))
-    (if ckpt
-        ;; Recovery from checkpoint
-        (let* ((ckpt-tx-id (checkpoint-tx-id ckpt))
-               (ckpt-schema (or schema (checkpoint-schema ckpt)))
-               (ckpt-datoms (checkpoint-datoms ckpt))
-               ;; Build initial basis from checkpoint datoms
-               (basis (build-basis-from-datoms ckpt-datoms ckpt-schema ckpt-tx-id)))
-          ;; Replay WAL records with tx-id > checkpoint-tx-id
-          (let ((records (kairos/storage/wal:wal-read wal)))
-            (dolist (record records)
-              (when (> (kairos/storage/wal:tx-record-id record) ckpt-tx-id)
-                (setf basis (kairos/transactor:apply-transaction
-                             basis
-                             (kairos/storage/wal:tx-record-datoms record)
-                             (kairos/storage/wal:tx-record-id record)))))
-            (values basis wal)))
-        ;; No checkpoint: full WAL replay
-        (let* ((use-schema (or schema (kairos/schema:make-schema)))
-               (basis (kairos/transactor:make-basis :schema use-schema)))
-          (let ((records (kairos/storage/wal:wal-read wal)))
-            (dolist (record records)
-              (setf basis (kairos/transactor:apply-transaction
-                           basis
-                           (kairos/storage/wal:tx-record-datoms record)
-                           (kairos/storage/wal:tx-record-id record)))))
-          (values basis wal)))))
+                 (load-checkpoint ckpt-path)))
+         (cutoff (if ckpt (checkpoint-tx-id ckpt) 0))
+         (base (if ckpt
+                   (build-basis-from-datoms (checkpoint-datoms ckpt)
+                                            (or schema (checkpoint-schema ckpt)) cutoff)
+                   (kairos/transactor:make-basis :schema schema)))
+         (wal (kairos/storage/wal:make-wal wal-path :encryption-key encryption-key))
+         (ready nil))
+    (unwind-protect
+         (progn
+           (dolist (record (kairos/storage/wal:wal-read wal))
+             (let ((id (kairos/storage/wal:tx-record-id record)))
+               (when (> id cutoff)
+                 (setf base (kairos/transactor:apply-transaction
+                             base (kairos/storage/wal:tx-record-datoms record) id)))))
+           ;; A completely rotated WAL has no record from which to infer this.
+           (setf (kairos/storage/wal::wal-next-id wal)
+                 (1+ (kairos/transactor:basis-tx-id base))
+                 ready t)
+           (values base wal))
+      (unless ready (kairos/storage/wal:wal-close wal)))))
 
 (defun build-basis-from-datoms (datoms schema tx-id)
   "Build a BASIS from a vector of datoms, schema, and tx-id.
@@ -269,10 +262,17 @@ Uses bulk-insert to insert all datoms into all four indexes at once."
           aevt (kairos/index/aevt:aevt-bulk-insert aevt datom-list)
           avet (kairos/index/avet:avet-bulk-insert avet datom-list)
           vaet (kairos/index/vaet:vaet-bulk-insert vaet datom-list))
-    (kairos/transactor:make-basis
-     :tx-id tx-id
-     :indexes (list :eavt eavt :aevt aevt :avet avet :vaet vaet)
-     :schema schema)))
+    (let* ((indexes (list :eavt eavt :aevt aevt :avet avet :vaet vaet))
+           (base (kairos/transactor:make-basis :tx-id tx-id :indexes indexes :schema schema))
+           (stats (kairos/transactor:fold-into-stats (make-hash-table :test 'eq) datoms)))
+      ;; EAVT order is not chronological. Count active assertions but keep
+      ;; historical extrema so as-of scans cannot exclude retracted values.
+      (loop for entry being the hash-values of stats do (setf (getf entry :count) 0))
+      (dolist (d (kairos/transactor:view-scan-datoms (kairos/transactor:make-basis-view base)))
+        (incf (getf (gethash (kairos/datom:datom-a d) stats) :count)))
+      (kairos/transactor:make-basis
+       :tx-id tx-id :indexes indexes :schema schema :stats stats
+       :fulltext (kairos/transactor:fold-into-fulltext (make-hash-table :test 'eq) datoms)))))
 
 ;; ── Transactor creation with checkpoint recovery ──
 
@@ -298,6 +298,8 @@ SCHEMA (if provided) overrides the checkpoint's schema."
             (slot-value tx 'kairos/transactor::wal) wal
             (slot-value tx 'kairos/transactor::db)
             (kairos/transactor:make-basis-view basis))
+      (kairos/transactor::reserve-entity-ids
+       tx (kairos/transactor:view-scan-datoms (kairos/transactor:db-history basis)))
       tx)))
 
 ;; ── WAL rotation ──

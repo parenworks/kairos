@@ -21,8 +21,7 @@
               :documentation "Schema at this basis point.")
    (fulltext  :reader basis-fulltext :initarg :fulltext
               :initform (make-hash-table :test 'eq)
-              :documentation "The full-text index: attribute to word to
-entity to count, folded per transaction alongside the stats.")
+              :documentation "Historical full-text candidates by attribute and word.")
    (stats     :reader basis-stats :initarg :stats
               :initform (make-hash-table :test 'eq)
               :documentation "Per-attribute statistics for the planner:
@@ -266,22 +265,18 @@ for the original one-transaction-one-fsync path (TRANSACT-DIRECT).")
                :documentation "Mutex guarding the group-commit submission
 queue and the leader flag. It is never held while the transactor lock
 is held, so the two locks cannot deadlock.")
-   (batch-cond :reader transactor-batch-cond
-               :initform (bt:make-condition-variable)
-               :documentation "Broadcast when pending transactions complete
-or the group-commit leader stands down.")
+   (write-failure :accessor transactor-write-failure :initform nil
+                  :documentation "Uncertain WAL outcome. Reopen before writing again.")
    (pending   :accessor transactor-pending :initform nil
               :documentation "Submitted transactions awaiting group commit,
-oldest first.")
+newest first, reversed once when detached.")
    (leader    :accessor transactor-leader :initform nil
-              :documentation "T while some thread is acting as the
-group-commit leader. Set and cleared under the batch lock.")
+              :documentation "The submission owning the current batch, or NIL.")
+   (reports :accessor transactor-reports :initform nil)
+   (reporting :accessor transactor-reporting :initform nil)
    (next-entity-id :accessor transactor-next-entity-id :initform 1
      :documentation "The next entity id TEMPID allocation hands out.
-Monotonic under the transactor lock; seeded above the highest id
-replayed from the WAL at startup. Callers mixing hand-picked ids
-above the counter with tempids in one database must seed the counter
-themselves (TRANSACTOR-NEXT-ENTITY-ID is setf-able).")
+Monotonic under the transactor lock, including explicit and recovered ids.")
    (tx-listeners :accessor transactor-tx-listeners :initform nil
      :documentation "Transaction report listeners: functions called
 with (TX-ID DATOMS VIEW) after each committed transaction, outside
@@ -324,26 +319,78 @@ fsync path."
       (replay-wal tx))
     tx))
 
+(defun reserve-entity-ids (transactor datoms)
+  "Reserve explicit ids before allocating any placeholders, regardless of order."
+  (let ((next (transactor-next-entity-id transactor))
+        (schema (transactor-schema transactor)))
+    (map nil (lambda (d)
+               (let ((e (kairos/datom:datom-e d))
+                     (v (kairos/datom:datom-v d)))
+                 (when (integerp e) (setf next (max next (1+ e))))
+                 (when (and (integerp v) (>= v next))
+                   (let ((attr (kairos/schema:schema-attribute schema (kairos/datom:datom-a d))))
+                     (when (and attr (eq (kairos/schema:attribute-type attr) kairos/schema:+type-ref+))
+                       (setf next (1+ v)))))))
+         datoms)
+    (setf (transactor-next-entity-id transactor) next)))
+
 (defun replay-wal (transactor)
   "Read the WAL and replay all transactions into the indexes."
   (let ((records (kairos/storage/wal:wal-read (transactor-wal transactor))))
     (when records
       (let ((basis (transactor-full-db transactor)))
         (dolist (record records)
+          (reserve-entity-ids transactor (kairos/storage/wal:tx-record-datoms record))
           (setf basis (apply-transaction basis
                                          (kairos/storage/wal:tx-record-datoms record)
                                          (kairos/storage/wal:tx-record-id record))))
         (setf (slot-value transactor 'full-db) basis)
-        (setf (slot-value transactor 'db) (make-basis-view basis))
-        ;; Seed tempid allocation above everything replayed.
-        (dolist (record records)
-          (map nil (lambda (d)
-                     (when (> (kairos/datom:datom-e d)
-                              (transactor-next-entity-id transactor))
-                       (setf (transactor-next-entity-id transactor)
-                             (kairos/datom:datom-e d))))
-               (kairos/storage/wal:tx-record-datoms record))
-        (incf (transactor-next-entity-id transactor)))))))
+        (setf (slot-value transactor 'db) (make-basis-view basis))))))
+
+(defun same-value-p (left right)
+  (if (stringp left) (equal left right) (equalp left right)))
+
+(defun transaction-changes (basis datoms tx-id)
+  "Compute the net changes for each touched entity and attribute. Never
+retract historical values again or store a caller-owned datom in a basis."
+  (let ((view (make-basis-view basis))
+        (groups (make-hash-table :test 'equal))
+        (changes nil)
+        (audit-only nil))
+    (map nil (lambda (d)
+               (push d (gethash (cons (kairos/datom:datom-e d)
+                                      (kairos/datom:datom-a d)) groups)))
+         datoms)
+    (maphash
+     (lambda (key operations)
+       (let* ((e (car key)) (a (cdr key))
+              (attr (kairos/schema:schema-attribute (basis-schema basis) a))
+              (one (and attr (eq (kairos/schema:attribute-cardinality attr)
+                                 kairos/schema:+card-one+)))
+              (old (mapcar #'kairos/datom:datom-v (view-search-eavt view e a)))
+              (new old)
+              (retracted nil))
+         (dolist (d (reverse operations))
+           (let ((v (kairos/datom:datom-v d)))
+             (cond ((not (kairos/datom:datom-added-p d))
+                    (pushnew v retracted :test #'same-value-p)
+                    (setf new (remove v new :test #'same-value-p)))
+                   (one (setf new (list v)))
+                   (t (pushnew v new :test #'same-value-p)))))
+         ;; An explicit retraction of an absent value is still an audit
+         ;; event, but it must not decrement the active count.
+         (dolist (v retracted)
+           (unless (or (member v old :test #'same-value-p)
+                       (member v new :test #'same-value-p))
+             (push (kairos/datom:make-datom e a (if (vectorp v) (copy-seq v) v) tx-id nil)
+                   audit-only)))
+         (dolist (v (set-difference old new :test #'same-value-p))
+           (push (kairos/datom:make-datom e a v tx-id nil) changes))
+         (dolist (v (set-difference new old :test #'same-value-p))
+           (push (kairos/datom:make-datom e a (if (vectorp v) (copy-seq v) v) tx-id)
+                 changes))))
+     groups)
+    (values (append audit-only changes) changes)))
 
 (defun apply-transaction (basis datoms tx-id)
   "Apply DATOMS (a list or vector of DATOMs) to BASIS, returning a new
@@ -361,51 +408,16 @@ incur."
   (let ((eavt (basis-index basis :eavt))
         (aevt (basis-index basis :aevt))
         (avet (basis-index basis :avet))
-        (vaet (basis-index basis :vaet))
-        (schema (basis-schema basis))
-        (all-datoms '()))
-    ;; First pass: detect implicit retractions and stamp tx-id
-    (map nil (lambda (d)
-               (when (kairos/datom:datom-added-p d)
-                 ;; For :card-one attributes, find and retract existing values
-                 (let ((attr (kairos/schema:schema-attribute
-                              schema (kairos/datom:datom-a d))))
-                   (when (and attr (eq (kairos/schema:attribute-cardinality attr)
-                                       kairos/schema:+card-one+))
-                     ;; Find existing assertions for this (e, a) that are still active
-                     (let ((existing (kairos/index/eavt:eavt-search
-                                      eavt (kairos/datom:datom-e d)
-                                      (kairos/datom:datom-a d))))
-                       (dolist (old existing)
-                         (when (and (kairos/datom:datom-added-p old)
-                                    (not (equalp (kairos/datom:datom-v old)
-                                                 (kairos/datom:datom-v d))))
-                           ;; Create implicit retraction for the old value
-                           (let ((retraction (kairos/datom:make-datom
-                                              (kairos/datom:datom-e old)
-                                              (kairos/datom:datom-a old)
-                                              (kairos/datom:datom-v old)
-                                              tx-id nil)))
-                             (push retraction all-datoms))))))))
-               ;; Stamp every datom (assertion or retraction) with the tx-id
-               (setf (kairos/datom:datom-tx d) tx-id)
-               (push d all-datoms))
-         datoms)
-    ;; Bulk-insert all datoms (assertions + implicit retractions) into each index
-    (let ((all (nreverse all-datoms)))
-      (setf eavt (kairos/index/eavt:eavt-bulk-insert eavt all)
-            aevt (kairos/index/aevt:aevt-bulk-insert aevt all)
-            avet (kairos/index/avet:avet-bulk-insert avet all)
-            vaet (kairos/index/vaet:vaet-bulk-insert vaet all))
-      ;; Fold over ALL, never ALL-DATOMS: NREVERSE reuses the list
-      ;; cells, so the original binding is undefined afterwards
-      ;; (typically the one-element tail).
+        (vaet (basis-index basis :vaet)))
+    (multiple-value-bind (all changes) (transaction-changes basis datoms tx-id)
       (make-basis :tx-id tx-id
-                  :indexes (list :eavt eavt :aevt aevt :avet avet :vaet vaet)
+                  :indexes (list :eavt (kairos/index/eavt:eavt-bulk-insert eavt all)
+                                 :aevt (kairos/index/aevt:aevt-bulk-insert aevt all)
+                                 :avet (kairos/index/avet:avet-bulk-insert avet all)
+                                 :vaet (kairos/index/vaet:vaet-bulk-insert vaet all))
                   :schema (basis-schema basis)
-                  :stats (fold-into-stats (basis-stats basis) all)
-                  :fulltext (fold-into-fulltext (basis-fulltext basis)
-                                                all)))))
+                  :stats (fold-into-stats (basis-stats basis) changes)
+                  :fulltext (fold-into-fulltext (basis-fulltext basis) changes)))))
 
 (defun fold-into-stats (stats datoms)
   "Return a new stats table with DATOMS folded into STATS, which is
@@ -518,44 +530,25 @@ Works on any view: an as-of pull returns the data as it stood then."
                      do (setf start i))))
 
 (defun fold-into-fulltext (index datoms)
-  "Return a new full-text index with DATOMS folded into INDEX (left
-untouched): assertions add (attribute, word, entity) counts for
-string values; retractions decrement and drop zero entries.
-Attribute to word to entity to count, outer level copied per
-transaction, word tables copied only for touched attributes."
+  "Keep historical candidates until excision. Search verifies visibility
+in the requested view. Copy touched dictionaries once; posting lists
+are immutable and share tails with earlier snapshots."
   (let ((copy (make-hash-table :test 'eq)))
-    (maphash (lambda (attr words) (setf (gethash attr copy) words))
-             index)
-    (flet ((touch (attr)
-             (or (gethash attr copy)
+    (maphash (lambda (attr words) (setf (gethash attr copy) words)) index)
+    (map nil
+         (lambda (d)
+           (let ((v (kairos/datom:datom-v d))
+                 (a (kairos/datom:datom-a d)))
+             (when (and (stringp v) (kairos/datom:datom-added-p d))
+               (when (eq (gethash a copy) (gethash a index))
                  (let ((fresh (make-hash-table :test 'equal)))
-                   (setf (gethash attr copy) fresh)
-                   fresh))))
-      (map nil
-           (lambda (d)
-             (let ((attr (kairos/datom:datom-a d))
-                   (v (kairos/datom:datom-v d)))
-               (when (stringp v)
-                 (let ((words (touch attr)))
-                   (dolist (word (tokenize-string v))
-                     (let ((entities (or (gethash word words)
-                                         (let ((fresh
-                                                 (make-hash-table :test 'eq)))
-                                           (setf (gethash word words) fresh)
-                                           fresh)))
-                           (e (kairos/datom:datom-e d)))
-                       (if (kairos/datom:datom-added-p d)
-                           (incf (gethash e entities 0))
-                           (let ((n (1- (gethash e entities 0))))
-                             (if (plusp n)
-                                 (setf (gethash e entities) n)
-                                 (remhash e entities))))))))))
-           datoms))
-    ;; Drop empty word tables.
-    (maphash (lambda (attr words)
-               (when (zerop (hash-table-count words))
-                 (remhash attr copy)))
-             copy)
+                   (when (gethash a index)
+                     (maphash (lambda (word ids) (setf (gethash word fresh) ids))
+                              (gethash a index)))
+                   (setf (gethash a copy) fresh)))
+               (dolist (word (tokenize-string v))
+                 (pushnew (kairos/datom:datom-e d) (gethash word (gethash a copy)))))))
+         datoms)
     copy))
 
 (defun fulltext-token-entities (index token attribute)
@@ -565,16 +558,13 @@ contain TOKEN, from the full-text INDEX."
     (flet ((scan-attr (attr)
              (let ((words-table (gethash attr index)))
                (when words-table
-                 (let ((entities (gethash token words-table)))
-                   (when entities
-                     (maphash (lambda (e n)
-                                (when (plusp n) (push e matches)))
-                              entities)))))))
+                 (dolist (id (gethash token words-table))
+                   (push id matches))))))
       (if attribute
           (scan-attr attribute)
           (maphash (lambda (attr _) (declare (ignore _)) (scan-attr attr))
                    index)))
-    matches))
+    (remove-duplicates matches)))
 
 (defun fulltext-search (view words &key (attribute nil))
   "Entities whose ATTRIBUTE value (any indexed attribute when NIL)
@@ -624,6 +614,7 @@ vector), rewriting both entity positions and :db.type/ref VALUES that
 name a tempid. Returns the new datom list and an alist of
 (tempid . allocated-id). Runs under the transactor lock: the
 allocation counter is monotonic and call-ordered."
+  (reserve-entity-ids transactor datoms)
   (let ((map '())
         (resolved (copy-seq datoms)))
     (flet ((resolve-one (x)
@@ -725,201 +716,117 @@ DONE flips when the transaction has committed (RESULT holds its
 published view, TEMPIDS its resolved tempid map) or failed (ERROR
 holds the condition to re-signal)."
   datoms
+  resolved
+  (condition (bt:make-condition-variable))
   (done nil)
   (result nil)
   (tempids nil)
   (error nil))
 
+(defun stage-transaction (tx pending basis)
+  "Build a private candidate. Validation failures affect only this submission."
+  (let ((input (pending-tx-datoms pending)))
+    (validate-datoms input (basis-schema basis))
+    (multiple-value-bind (datoms tempids) (resolve-tempids tx input)
+      (let ((next (apply-transaction basis datoms (1+ (basis-tx-id basis)))))
+        (setf (pending-tx-resolved pending) datoms
+              (pending-tx-tempids pending) tempids
+              (pending-tx-result pending) (make-basis-view next))
+        next))))
+
+(defun persist-batch (tx staged)
+  "After any write failure the WAL may contain an unknown prefix of STAGED.
+Do not allow later commits to build on a possibly divergent in-memory state."
+  (let ((wal (transactor-wal tx)))
+    (when wal
+      (setf (transactor-write-failure tx) t)
+      (dolist (p staged)
+        (unless (= (kairos/storage/wal::wal-next-id wal)
+                   (basis-tx-id (pending-tx-result p)))
+          (error "WAL transaction sequence disagrees with the current basis."))
+        (kairos/storage/wal:wal-append wal (pending-tx-resolved p) :sync-p nil))
+      (kairos/storage/wal:wal-sync wal)
+      (setf (transactor-write-failure tx) nil))))
+
+(defun commit-pending-batch (tx batch)
+  (bt:with-lock-held ((transactor-lock tx))
+    (when (transactor-write-failure tx)
+      (error "Uncertain WAL outcome. Reopen the database before writing."))
+    (let ((basis (transactor-full-db tx))
+          (staged nil))
+      (dolist (p batch)
+        (handler-case
+            (progn (setf basis (stage-transaction tx p basis)) (push p staged))
+          (error (e) (setf (pending-tx-error p) e))))
+      (when staged
+        (let ((head (pending-tx-result (first staged))))
+          (setf staged (nreverse staged))
+          (persist-batch tx staged)
+          (setf (transactor-full-db tx) basis
+                (slot-value tx 'db) head))
+        (dolist (p staged)
+          (let ((id (basis-tx-id (pending-tx-result p))))
+            (dolist (d (pending-tx-resolved p))
+              (when (zerop (kairos/datom:datom-tx d))
+                (setf (kairos/datom:datom-tx d) id)))))
+        (bt:with-lock-held ((transactor-listener-lock tx))
+          (when (transactor-tx-listeners tx)
+            (setf (transactor-reports tx) (nconc (transactor-reports tx) staged))))))))
+
+(defun drain-reports (tx)
+  "Only one caller drains the FIFO. Reentrant transactions enqueue behind
+the current report instead of recursing or waiting for their own listener."
+  (bt:with-lock-held ((transactor-listener-lock tx))
+    (when (transactor-reporting tx) (return-from drain-reports))
+    (setf (transactor-reporting tx) t))
+  (loop for p = (bt:with-lock-held ((transactor-listener-lock tx))
+                  (or (pop (transactor-reports tx))
+                      (setf (transactor-reporting tx) nil)))
+        while p
+        do (let ((view (pending-tx-result p)))
+             (fire-tx-listeners tx (basis-tx-id view) (pending-tx-resolved p) view))))
+
+(defun acquire-batch (tx pending)
+  "Return the next FIFO batch to its leader, or NIL to a completed follower."
+  (bt:with-lock-held ((transactor-batch-lock tx))
+    (push pending (transactor-pending tx))
+    (loop while (and (transactor-leader tx) (not (pending-tx-done pending)))
+          do (bt:condition-wait (pending-tx-condition pending) (transactor-batch-lock tx)))
+    (unless (pending-tx-done pending)
+      (setf (transactor-leader tx) pending)
+      (prog1 (nreverse (transactor-pending tx))
+        (setf (transactor-pending tx) nil)))))
+
+(defun finish-batch (tx batch failure)
+  (bt:with-lock-held ((transactor-batch-lock tx))
+    (dolist (p batch)
+      (when (and failure (not (pending-tx-error p)))
+        (setf (pending-tx-error p) failure))
+      (setf (pending-tx-done p) t)
+      (bt:condition-notify (pending-tx-condition p)))
+    (setf (transactor-leader tx) nil)
+    (when (transactor-pending tx)
+      (bt:condition-notify (pending-tx-condition (first (transactor-pending tx)))))))
+
 (defun transact (transactor datoms)
-  "Apply DATOMS (a sequence of DATOMs) as a single atomic transaction.
-
-The transaction is:
-  1. Validated against the schema (type checking, cardinality), in
-     the submitting thread, so schema conditions and their restarts
-     are interactive in the caller's dynamic context.
-  2. Appended to the WAL and made durable.
-  3. Applied to all four indexes.
-  4. Published as the new database basis.
-
-With group commit enabled (the default), concurrent submissions
-batch: one leader thread appends every pending transaction to the
-WAL and performs a single fsync for the whole batch. Each submitter
-still waits for its own durability, its own transaction id, and the
-basis view of its own transaction, exactly as in the direct path;
-only the fsync is shared. A schema change racing inside a batch is
-caught by re-validation in the leader and delivered to the
-submitter as an ordinary error.
-
-Returns the basis view of the committed transaction."
-  (if (transactor-group-commit-p transactor)
-      (group-transact transactor datoms)
-      (transact-direct transactor datoms)))
-
-(defun transact-direct (transactor datoms)
-  "Apply DATOMS as one transaction, fsyncing the WAL per transaction.
-The original single-writer path; used when group commit is disabled."
-  (bt:with-lock-held ((transactor-lock transactor))
-    (let ((full-basis (transactor-full-db transactor)))
-      ;; 1. Validate against schema (tempids conform)
-      (validate-datoms datoms (basis-schema full-basis))
-      ;; 2. Resolve tempids under the lock: monotonic allocation.
-      (multiple-value-bind (datoms tempids)
-          (resolve-tempids transactor datoms)
-        ;; 3. Append to WAL
-        (let ((tx-id (when (transactor-wal transactor)
-                       (kairos/storage/wal:tx-record-id
-                        (kairos/storage/wal:wal-append (transactor-wal transactor) datoms)))))
-          ;; If no WAL (in-memory), generate a monotonic id
-          (unless tx-id
-            (setf tx-id (1+ (basis-tx-id full-basis))))
-          ;; 4. Apply to indexes (inserts both assertions and retractions)
-          (let ((new-full-basis (apply-transaction full-basis datoms tx-id)))
-            ;; 5. Publish: store full basis and create current view
-            (setf (slot-value transactor 'full-db) new-full-basis)
-            (let ((view (make-basis-view new-full-basis)))
-              (setf (slot-value transactor 'db) view)
-              (fire-tx-listeners transactor tx-id datoms view)
-              (values view tempids))))))))
-
-(defun group-transact (transactor datoms)
-  "Submit DATOMS to the group-commit machinery and wait for commit."
+  "Validate and commit DATOMS. Return this transaction's view and tempid map.
+Concurrent submissions may share a WAL sync, but no view is published
+before that sync succeeds. On an uncertain WAL error reopen before retrying."
+  (validate-datoms datoms (basis-schema (transactor-full-db transactor)))
   (let ((pending (make-pending-tx :datoms datoms)))
-    ;; 1. Validate in the caller's thread, with the caller's restarts.
-    (validate-datoms datoms
-                     (basis-schema (transactor-full-db transactor)))
-    ;; 2. Enqueue, oldest first.
-    (bt:with-lock-held ((transactor-batch-lock transactor))
-      (setf (transactor-pending transactor)
-            (append (transactor-pending transactor) (list pending))))
-    ;; 3. Become the leader if there is none.
-    (when (bt:with-lock-held ((transactor-batch-lock transactor))
-            (cond ((transactor-leader transactor) nil)
-                  (t (setf (transactor-leader transactor) t))))
-      (unwind-protect
-           (leader-loop transactor)
-        ;; Abnormal-exit cleanup: if leadership is still ours, stand
-        ;; down and fail everything not yet completed so no waiter
-        ;; hangs. Committed transactions are already done and durable.
-        (bt:with-lock-held ((transactor-batch-lock transactor))
-          (when (transactor-leader transactor)
-            (setf (transactor-leader transactor) nil)
-            (dolist (p (transactor-pending transactor))
-              (unless (pending-tx-done p)
-                (setf (pending-tx-error p)
-                      (make-condition 'error
-                                      :format-control "group commit leader exited")
-                      (pending-tx-done p) t)
-                (bt:condition-notify (transactor-batch-cond transactor))))
-            (setf (transactor-pending transactor) nil)))))
-    ;; 4. Wait for completion.
-    (bt:with-lock-held ((transactor-batch-lock transactor))
-      (loop until (pending-tx-done pending)
-            do (bt:condition-wait (transactor-batch-cond transactor)
-                                  (transactor-batch-lock transactor))))
-    ;; 5. Deliver the result, or re-signal the failure here.
-    (if (pending-tx-error pending)
-        (error (pending-tx-error pending))
-        (values (pending-tx-result pending)
-                (pending-tx-tempids pending)))))
-
-(defun leader-loop (transactor)
-  "Commit pending transactions until the queue drains, then stand down.
-Entered by the submitter that took leadership; holds no locks. The
-stand-down check and every enqueue run under the batch lock, so a
-transaction enqueued during a commit is always picked up by the next
-loop iteration (or by its own submitter, after leadership is
-released): there is no lost-wakeup window."
-  (loop
-    (let ((batch (bt:with-lock-held ((transactor-batch-lock transactor))
-                  (prog1 (nreverse (transactor-pending transactor))
-                    (setf (transactor-pending transactor) nil)))))
-      (when batch
-        (commit-pending-batch transactor batch))
-      (bt:with-lock-held ((transactor-batch-lock transactor))
-        (when (null (transactor-pending transactor))
-          (setf (transactor-leader transactor) nil)
-          (return-from leader-loop))))))
-
-(defun notify-pending-done (transactor pending)
-  "Mark PENDING done and wake one waiter. Callers hold the batch lock
-and issue one notify per completed pending: bordeaux-threads has no
-condition broadcast, but back-to-back notifies under a lock move
-distinct waiters off the condition queue, so one notify per completed
-pending wakes every interested submitter."
-  (setf (pending-tx-done pending) t)
-  (bt:condition-notify (transactor-batch-cond transactor)))
-
-(defun commit-one-pending (transactor pending)
-  "Commit one PENDING under the transactor lock: re-validate, resolve
-tempids, append to the WAL without syncing, apply, publish the basis,
-and record the listener report in REPORTS (lexically bound by
-COMMIT-PENDING-BATCH). Returns the report, or signals."
-  (let* ((full-basis (transactor-full-db transactor))
-         (datoms (pending-tx-datoms pending)))
-    (validate-datoms datoms (basis-schema full-basis))
-    ;; Tempids resolve under the transactor lock: the allocation
-    ;; counter is monotonic and call-ordered within the batch.
-    (multiple-value-bind (datoms tempids)
-        (resolve-tempids transactor datoms)
-      (setf (pending-tx-tempids pending) tempids)
-      (let ((tx-id (if (transactor-wal transactor)
-                       (kairos/storage/wal:tx-record-id
-                        (kairos/storage/wal:wal-append
-                         (transactor-wal transactor) datoms :sync-p nil))
-                       (1+ (basis-tx-id full-basis)))))
-        (let* ((new-full-basis (apply-transaction full-basis datoms tx-id))
-               (view (make-basis-view new-full-basis)))
-          ;; Publish: full-db AND the current view, exactly as
-          ;; TRANSACT-DIRECT does, so peers syncing through
-          ;; TRANSACTOR-DB see this transaction and not a stale
-          ;; basis. Each submitter's own result is the view of its
-          ;; own transaction.
-          (setf (slot-value transactor 'full-db) new-full-basis)
-          (setf (slot-value transactor 'db) view)
-          (setf (pending-tx-result pending) view)
-          (list tx-id datoms view))))))
-
-(defun commit-pending-batch (transactor batch)
-  "Commit BATCH (a list of PENDING-TX) as one group.
-
-Under the transactor lock each transaction is re-validated against
-the basis at its commit position (a schema change earlier in the
-batch may have invalidated it), its tempids are resolved, and it is
-appended to the WAL WITHOUT syncing; one WAL-SYNC then makes every
-record in the batch durable at once. Tx listeners fire outside the
-transactor lock after the sync; waiters are marked done and woken
-under the batch lock, one notify per completed pending."
-  (let ((reports '()))
-    (handler-case
-        (bt:with-lock-held ((transactor-lock transactor))
-          (dolist (pending batch)
-            (handler-case
-                (push (commit-one-pending transactor pending) reports)
-              (error (e)
-                (setf (pending-tx-error pending) e))))
-          ;; One fsync for the whole batch. Every waiter below
-          ;; returns only after its record is durable.
-          (when (transactor-wal transactor)
-            (kairos/storage/wal:wal-sync (transactor-wal transactor))))
-      ;; Catastrophic path (e.g. WAL write failure): fail every
-      ;; pending that has neither a result nor an error, so waiters
-      ;; wake.
-      (error (e)
-        (dolist (pending batch)
-          (unless (or (pending-tx-result pending)
-                      (pending-tx-error pending))
-            (setf (pending-tx-error pending) e)))))
-    ;; Fire the tx listeners outside the transactor lock: user code
-    ;; must never deadlock the writer, and a listener error must
-    ;; never break the commit.
-    (dolist (report (nreverse reports))
-      (apply #'fire-tx-listeners transactor report))
-    ;; Mark done and wake the waiters (outside the transactor lock).
-    ;; One notify per completed pending, under the batch lock.
-    (bt:with-lock-held ((transactor-batch-lock transactor))
-      (dolist (pending batch)
-        (notify-pending-done transactor pending))))
-  batch)
+    (if (transactor-group-commit-p transactor)
+        (let ((batch (acquire-batch transactor pending)))
+          (when batch
+            (let ((failure (make-condition 'simple-error :format-control "Commit interrupted")))
+              (unwind-protect
+                   (handler-case
+                       (progn (commit-pending-batch transactor batch) (setf failure nil))
+                     (error (e) (setf failure e)))
+                (finish-batch transactor batch failure)))))
+        (commit-pending-batch transactor (list pending)))
+    (drain-reports transactor)
+    (when (pending-tx-error pending) (error (pending-tx-error pending)))
+    (values (pending-tx-result pending) (pending-tx-tempids pending))))
 
 (defun current-time-ms ()
   "Return current time in milliseconds (for lease expiry calculations)."
@@ -1167,4 +1074,3 @@ an underscore immediately after its namespace slash."
          (pos (position #\/ name)))
     (and pos (< (1+ pos) (length name))
          (char= (char name (1+ pos)) #\_))))
-

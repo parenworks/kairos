@@ -12,43 +12,44 @@
 (defvar *rule-db* nil
   "The current rule database, bound by CONNECT/WITH-DB.")
 
-(defun connect (path &key (cache-capacity 4096) schema)
-  "Connect to a Kairos database at PATH.
-
-Creates a peer and (if a WAL file exists) a transactor for write-through.
-Sets *PEER* and *TRANSACTOR* dynamically.  Returns the peer.
-
-If PATH does not exist, a new empty database is created.
-If SCHEMA is provided, it is used; otherwise an empty schema is created."
-  (let* ((schema (or schema (kairos/schema:make-schema)))
-         (tx (kairos/transactor:make-transactor :schema schema))
-         (peer (kairos/peer:make-peer :transactor tx
-                                      :schema schema
-                                      :cache (kairos/cache:make-cache :capacity cache-capacity))))
-    (kairos/peer:peer-connect peer tx)
-    (setf *peer* peer
-          *transactor* tx
-          *rule-db* (kairos/peer:peer-rules peer))
-    peer))
-
 (defun disconnect ()
-  "Disconnect from the current database.
-Flushes the peer cache and clears *PEER* and *TRANSACTOR*."
+  "Disconnect the current peer and close its write-ahead log."
   (when *peer*
     (kairos/peer:peer-disconnect *peer*))
+  (when (and *transactor* (transactor-wal *transactor*))
+    (wal-close (transactor-wal *transactor*)))
   (setf *peer* nil
         *transactor* nil
         *rule-db* nil))
 
+(defun connect (path &key (cache-capacity 4096) schema)
+  "Open the WAL at PATH, recovering its checkpoint and subsequent writes.
+Use :MEMORY for an ephemeral database. Supply the original SCHEMA on
+reopen unless it is available from a checkpoint. Returns the peer."
+  (when *peer* (disconnect))
+  (let* ((cache (make-cache :capacity cache-capacity))
+         (tx (if (eq path :memory)
+                 (make-transactor :schema schema)
+                 (progn
+                   (ensure-directories-exist path)
+                   (kairos/checkpoint:make-transactor-with-checkpoint
+                    path :schema schema))))
+         (peer (make-peer :transactor tx :schema (transactor-schema tx)
+                          :cache cache)))
+    (peer-connect peer tx)
+    (setf *peer* peer
+          *transactor* tx
+          *rule-db* (peer-rules peer))
+    peer))
+
 (defun transact (datoms)
   "Apply DATOMS (a list of DATOMs) as a single atomic transaction.
-Uses the current *TRANSACTOR*.  Returns the new database basis."
+Returns the new view and the tempid mapping as a second value."
   (unless *transactor*
     (error "No transactor connected; call CONNECT first."))
-  (let ((result (kairos/transactor:transact *transactor* datoms)))
+  (multiple-value-prog1 (kairos/transactor:transact *transactor* datoms)
     (when *peer*
-      (kairos/peer:peer-sync *peer*))
-    result))
+      (kairos/peer:peer-sync *peer*))))
 
 (defun split-view-options (args)
   "Split the Q argument property list ARGS into three values: the
@@ -269,20 +270,12 @@ normally."
 (defmacro with-db ((path &key (cache-capacity 4096) schema) &body body)
   "Connect to the database at PATH, execute BODY, then disconnect.
 *PEER* and *TRANSACTOR* are bound dynamically for the duration of BODY."
-  (let ((old-peer (gensym "OLD-PEER"))
-        (old-tx (gensym "OLD-TX"))
-        (old-rules (gensym "OLD-RULES")))
-    `(let ((,old-peer *peer*)
-           (,old-tx *transactor*)
-           (,old-rules *rule-db*))
-       (unwind-protect
-            (progn
-              (connect ,path :cache-capacity ,cache-capacity :schema ,schema)
-              ,@body)
-         (disconnect)
-         (setf *peer* ,old-peer
-               *transactor* ,old-tx
-               *rule-db* ,old-rules)))))
+  `(let ((*peer* nil) (*transactor* nil) (*rule-db* nil))
+     (unwind-protect
+          (progn
+            (connect ,path :cache-capacity ,cache-capacity :schema ,schema)
+            ,@body)
+       (disconnect))))
 
 (defmacro defrule (head &body body)
   "Define a Datalog rule.

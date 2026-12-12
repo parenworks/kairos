@@ -1,0 +1,108 @@
+;;;; SPDX-License-Identifier: AGPL-3.0-or-later
+
+(in-package #:kairos/tests/transactor)
+
+(def-suite :kairos/reliability :in :kairos)
+(in-suite :kairos/reliability)
+
+(defun project-schema ()
+  (kairos:defschema
+    (:task/name :db.type/string :db.card/one)
+    (:task/priority :db.type/integer :db.card/one)
+    (:task/tag :db.type/string :db.card/many)
+    (:task/parent :db.type/ref :db.card/one)))
+
+(defun task (id name)
+  (make-datom id :task/name name))
+
+(defclass failing-wal (wal)
+  ((observer :accessor observer)))
+
+(defmethod wal-sync ((wal failing-wal))
+  (funcall (observer wal))
+  (error "Simulated sync failure"))
+
+(test failed-sync-is-not-a-commit
+  (uiop:with-temporary-file (:pathname path)
+    (let* ((wal (change-class (make-wal path) 'failing-wal))
+           (tx (make-transactor :wal wal :schema (project-schema)))
+           (seen nil)
+           (reports nil))
+      (unwind-protect
+           (progn
+             (setf (observer wal) (lambda () (setf seen (db-basis tx))))
+             (add-tx-listener tx (lambda (&rest report) (push report reports)))
+             (signals error (transact tx (list (task 1 "Unconfirmed"))))
+             (is (eql 0 seen))
+             (is (= 0 (db-basis tx)))
+             (is (null reports))
+             (signals error (transact tx (list (task 2 "Must reopen")))))
+        (wal-close wal)))))
+
+(test public-reopen-and-tempids
+  (uiop:with-temporary-file (:pathname path :type "log")
+    (let ((schema (project-schema)))
+      (kairos:with-db (path :schema schema)
+        (multiple-value-bind (view ids)
+            (kairos:transact (list (task "first" "Alpha") (task 1 "Existing")))
+          (is (equal '(("first" . 2)) ids))
+          (is (= 1 (basis-tx-id view)))))
+      (kairos:with-db (path :schema schema)
+        (is (= 1 (kairos:db-basis)))
+        (is (equal "Existing" (getf (kairos:entity 1) :task/name)))
+        (is (equal "Alpha" (getf (kairos:entity 2) :task/name)))
+        (is (equal '(("next" . 3))
+                   (nth-value 1 (kairos:transact (list (task "next" "Beta"))))))))))
+
+(test checkpoint-empty-wal-two-restarts
+  (uiop:with-temporary-file (:pathname path :type "log")
+    (let ((checkpoint (kairos/checkpoint:checkpoint-path path)))
+      (assert (not (probe-file checkpoint)))
+      (flet ((open-db ()
+               (kairos/checkpoint:make-transactor-with-checkpoint
+                path :schema (project-schema))))
+        (unwind-protect
+             (let ((tx (open-db)))
+               (unwind-protect
+                    (progn
+                      (transact tx (list (task 1 "Alpha") (task 10 "Other")))
+                      (transact tx (list (task 1 "Beta")))
+                      (kairos/checkpoint:checkpoint-and-truncate tx)
+                      (wal-close (transactor-wal tx))
+                      (setf tx (open-db))
+                      (is (equal '(1) (fulltext-search (transactor-db tx) "beta")))
+                      (is (equal '(1) (fulltext-search (db-as-of (transactor-db tx) 1) "alpha")))
+                      (is (eql 2 (getf (gethash :task/name (basis-stats (transactor-full-db tx)))
+                                       :count)))
+                      (multiple-value-bind (view ids) (transact tx (list (task "new" "Gamma")))
+                        (is (= 3 (basis-tx-id view)))
+                        (is (equal '(("new" . 11)) ids)))
+                      (wal-close (transactor-wal tx))
+                      (setf tx (open-db))
+                      (is (= 3 (db-basis tx)))
+                      (is (equal '(11) (fulltext-search (transactor-db tx) "gamma"))))
+                 (wal-close (transactor-wal tx))))
+          (uiop:delete-file-if-exists checkpoint))))))
+
+(test historical-search-and-statistics
+  (let* ((tx (make-transactor :schema (project-schema)))
+         (old (transact tx (list (task 1 "Alpha") (task 2 "Other")))))
+    (transact tx (list (task 1 "Beta")))
+    (transact tx (list (task 1 "Gamma")))
+    (is (equal '(1) (fulltext-search old "alpha")))
+    (is (equal '(1) (fulltext-search (db-as-of (transactor-db tx) 1) "alpha")))
+    (is (null (fulltext-search (transactor-db tx) "alpha")))
+    (is (= 2 (getf (gethash :task/name (basis-stats (transactor-full-db tx))) :count)))))
+
+(test ordered-reentrant-listeners
+  (dolist (group '(t nil))
+    (let ((tx (make-transactor :schema (project-schema) :group-commit group))
+          (reports nil))
+      (add-tx-listener tx (lambda (id datoms view)
+                            (declare (ignore datoms view))
+                            (when (= id 1) (transact tx (list (task 2 "Child"))))
+                            (push id reports)))
+      (let ((first (sb-ext:with-timeout 5 (transact tx (list (task 1 "Parent"))))))
+        (is (= 1 (basis-tx-id first)))
+        (is (= 2 (db-basis tx)))
+        (is (equal '(2 1) reports))))))

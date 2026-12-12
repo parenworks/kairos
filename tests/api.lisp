@@ -145,7 +145,7 @@
                                 :cardinality kairos/schema:+card-one+))))
     (unwind-protect
          (progn
-           (kairos/api:connect "/tmp/test-kairos-api" :schema schema)
+           (kairos/api:connect :memory :schema schema)
            (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice")))
            (is (= 1 (kairos/api:db-basis))))
       (kairos/api:disconnect))))
@@ -159,7 +159,7 @@
                                 :cardinality kairos/schema:+card-one+))))
     (unwind-protect
          (progn
-           (kairos/api:connect "/tmp/test-kairos-api-q" :schema schema)
+           (kairos/api:connect :memory :schema schema)
            (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice")))
            (kairos/api:transact (list (kairos/datom:make-datom 2 :person/name "Bob")))
            (let ((rows (kairos/api:q :select (?name)
@@ -179,7 +179,7 @@
                                 :cardinality kairos/schema:+card-one+))))
     (unwind-protect
          (progn
-           (kairos/api:connect "/tmp/test-kairos-entity" :schema schema)
+           (kairos/api:connect :memory :schema schema)
            (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice")
                                       (kairos/datom:make-datom 1 :person/age 30)))
            (let ((ent (kairos/api:entity 1)))
@@ -196,7 +196,7 @@
                                 :cardinality kairos/schema:+card-one+))))
     (unwind-protect
          (progn
-           (kairos/api:connect "/tmp/test-kairos-views" :schema schema)
+           (kairos/api:connect :memory :schema schema)
            (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice")))
            (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alicia")))
            (is (= 2 (kairos/api:db-basis)))
@@ -212,7 +212,7 @@
                  (make-instance 'kairos/schema:attribute
                                 :name :person/name :type kairos/schema:+type-string+
                                 :cardinality kairos/schema:+card-one+))))
-    (kairos/api:with-db ("/tmp/test-kairos-with-db" :schema schema)
+    (kairos/api:with-db (:memory :schema schema)
       (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice")))
       (is (= 1 (kairos/api:db-basis)))
       (let ((rows (kairos/api:q :select (?name)
@@ -231,7 +231,7 @@
                                 :cardinality kairos/schema:+card-one+))))
     (unwind-protect
          (progn
-           (kairos/api:connect "/tmp/test-kairos-defrule" :schema schema)
+           (kairos/api:connect :memory :schema schema)
            (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice")
                                       (kairos/datom:make-datom 1 :person/employer 100)))
            ;; Define a rule
@@ -347,14 +347,9 @@
                   :name :person/name :type kairos/schema:+type-string+
                   :cardinality kairos/schema:+card-one+)))
 
-(defmacro with-view-test-db ((path) &body body)
+(defmacro with-view-test-db (() &body body)
   "Run BODY with a fresh connected database using the view test schema."
-  `(let ((schema (make-view-test-schema)))
-     (unwind-protect
-          (progn
-            (kairos/api:connect ,path :schema schema)
-            ,@body)
-       (kairos/api:disconnect))))
+  `(kairos:with-db (:memory :schema (make-view-test-schema)) ,@body))
 
 (defun name-rows (query-result)
   "Extract the ?N values from query result rows as a sorted list."
@@ -364,7 +359,7 @@
 (test with-transaction-syncs-peer
   "WITH-TRANSACTION commits are visible to Q immediately (the peer
 basis is synchronized after commit, not left stale)."
-  (with-view-test-db ("/tmp/test-api-with-tx-sync")
+  (with-view-test-db ()
     (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice")))
     (kairos/api:with-transaction ()
       (kairos/api:tx-retract 1 :person/name "Alice")
@@ -378,7 +373,7 @@ basis is synchronized after commit, not left stale)."
 public package and commit through WITH-TRANSACTION."
   (is (fboundp 'kairos:tx-assert))
   (is (fboundp 'kairos:tx-retract))
-  (with-view-test-db ("/tmp/test-api-tx-helpers")
+  (with-view-test-db ()
     (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice")))
     (kairos:with-transaction ()
       (kairos:tx-retract 1 :person/name "Alice")
@@ -389,7 +384,7 @@ public package and commit through WITH-TRANSACTION."
 
 (test q-as-of-view
   ":IN (:AS-OF TX-ID) queries the database as of a past transaction."
-  (with-view-test-db ("/tmp/test-api-q-as-of")
+  (with-view-test-db ()
     (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice")))
     (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice" 0 nil)
                                 (kairos/datom:make-datom 1 :person/name "Alice Cooper")))
@@ -403,7 +398,7 @@ public package and commit through WITH-TRANSACTION."
 
 (test q-as-of-with-runtime-value
   ":AS-OF accepts a runtime-computed transaction id."
-  (with-view-test-db ("/tmp/test-api-q-as-of-runtime")
+  (with-view-test-db ()
     (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice")))
     (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice" 0 nil)
                                 (kairos/datom:make-datom 1 :person/name "Alice Cooper")))
@@ -415,7 +410,7 @@ public package and commit through WITH-TRANSACTION."
 
 (test q-since-view
   ":IN (:SINCE TX-ID) sees only datoms asserted after a transaction."
-  (with-view-test-db ("/tmp/test-api-q-since")
+  (with-view-test-db ()
     (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice")))
     (kairos/api:transact (list (kairos/datom:make-datom 2 :person/name "Bob")))
     (is (equal '("Bob")
@@ -425,7 +420,7 @@ public package and commit through WITH-TRANSACTION."
 
 (test q-history-view
   ":IN (:HISTORY T) includes retracted values alongside current ones."
-  (with-view-test-db ("/tmp/test-api-q-history")
+  (with-view-test-db ()
     (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice")))
     (kairos/api:transact (list (kairos/datom:make-datom 1 :person/name "Alice" 0 nil)
                                 (kairos/datom:make-datom 1 :person/name "Alice Cooper")))

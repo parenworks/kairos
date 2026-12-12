@@ -160,8 +160,10 @@ far."
       (error () nil))
     (nreverse records)))
 
-(defun wal-sync (wal)
-  "Force pending WAL writes to disk (fsync)."
+(defgeneric wal-sync (wal)
+  (:documentation "Force pending WAL writes to disk (fsync)."))
+
+(defmethod wal-sync ((wal wal))
   (let ((stream (wal-stream wal)))
     (finish-output stream)
     (sb-posix:fsync (sb-sys:fd-stream-fd stream))))

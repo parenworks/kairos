@@ -253,7 +253,7 @@
   (let ((schema (make-e2e-schema)))
     (unwind-protect
          (progn
-           (kairos/api:connect "/tmp/test-e2e-full" :schema schema)
+           (kairos/api:connect :memory :schema schema)
            ;; Transact
            (transact (list (kairos/datom:make-datom 1 :person/name "Alice")
                            (kairos/datom:make-datom 1 :person/age 30)

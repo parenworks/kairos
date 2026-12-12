@@ -402,10 +402,11 @@ of them."
                 (box (cons nil nil)))
            (let ((workers
                    (loop for i below threads
-                         collect (bt:make-thread
-                                  (lambda ()
-                                    (%group-commit-worker
-                                     tx i per-thread lock box))))))
+                         collect (let ((worker i))
+                                   (bt:make-thread
+                                    (lambda ()
+                                      (%group-commit-worker
+                                       tx worker per-thread lock box)))))))
              (mapc #'bt:join-thread workers))
            (is (null (cdr box)) "~A" (cdr box))
            (is (= (* threads per-thread) (length (car box))))
@@ -437,10 +438,11 @@ replays every transaction."
                                                        :schema (make-test-schema))))
            (let ((threads
                    (loop for i below 4
-                         collect (bt:make-thread
-                                  (lambda ()
-                                    (kairos/transactor:transact
-                                     tx (list (kairos/datom:make-datom i :person/age i))))))))
+                         collect (let ((id i))
+                                   (bt:make-thread
+                                    (lambda ()
+                                      (kairos/transactor:transact
+                                       tx (list (kairos/datom:make-datom id :person/age id)))))))))
              (mapc #'bt:join-thread threads))
            (kairos/storage/wal:wal-close wal)
            ;; Reopen and replay.
@@ -708,7 +710,7 @@ scans, not results."
 (test q-explain-through-the-macro
   "The Q macro's :EXPLAIN T routes to the plan."
   (let ((tx (make-test-transactor)))
-    (kairos/api:with-db ("/tmp/test-q-explain"
+    (kairos/api:with-db (:memory
                          :schema (make-test-schema))
       (kairos/api:transact
        (list (kairos/datom:make-datom 1 :person/name "Alice")))
