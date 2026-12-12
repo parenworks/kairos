@@ -37,6 +37,7 @@
       :depends-on ("datom" "conditions" "crypto")
       :components
       ((:file "block")
+       (:file "s3"      :depends-on ("block"))
        (:file "segment" :depends-on ("block"))
        (:file "wal"     :depends-on ("block"))
        (:file "btree"   :depends-on ("segment" "block"))))
@@ -66,6 +67,7 @@
      (:file "metrics"      :depends-on ("packages"))
      (:file "pool"         :depends-on ("wire"))
      (:file "paging"       :depends-on ("transactor" "storage" "datom" "cache"))
+     (:file "sharding"     :depends-on ("paging" "checkpoint"))
      (:file "excision"     :depends-on ("transactor" "checkpoint"))
      (:file "blob"         :depends-on ("storage" "transactor" "peer" "schema"))))))
 

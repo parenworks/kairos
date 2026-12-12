@@ -190,12 +190,14 @@ cached child pages. Metadata and full-text candidates remain resident."
       :stats (kairos/transactor:basis-stats basis)
       :fulltext (kairos/transactor:basis-fulltext basis))))
 
+(defgeneric roots-loaded-p (tree)
+  (:method ((tree kairos/storage/btree:btree)) t)
+  (:method ((tree lazy-btree)) (lazy-btree-loaded-p tree)))
+
 (defun basis-loaded-p (basis)
   "Whether every index root of BASIS has been loaded, independent of the LRU."
   (loop for (keyword . class) in *index-classes*
         for tree = (index-tree
                     (kairos/transactor:basis-index basis keyword)
                     keyword)
-        always (if (typep tree 'lazy-btree)
-                   (lazy-btree-loaded-p tree)
-                   t)))
+        always (roots-loaded-p tree)))

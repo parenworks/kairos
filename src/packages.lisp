@@ -284,6 +284,7 @@ timestamps."))
            #:serialize-btree
            #:deserialize-btree
            #:basis-evict
+           #:basis-shard
            #:basis-loaded-p)
   (:documentation
    "Immutable snapshot pages with lazy roots and a bounded child-page cache."))
@@ -468,6 +469,8 @@ are tracked so that cache sizing can be tuned empirically."))
            #:block-store-list
            #:file-block-store
            #:make-file-block-store
+           #:s3-block-store
+           #:make-s3-block-store
            #:memory-block-store
            #:make-memory-block-store
            #:encrypted-block-store
@@ -570,6 +573,7 @@ system to flush pending writes to disk."))
            #:btree-delete
            #:btree-root
            #:btree-key-order
+           #:key-less-p
            #:btree-empty-p
            #:btree-node
            #:resolve-node

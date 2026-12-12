@@ -64,6 +64,10 @@ Keys and children are stored as simple vectors for fast AREF access."
 (defun resolve-node (child)
   (if (btree-node-p child) child (load-node child)))
 
+(defparameter *btree-order* 64
+  "Maximum number of children per B-tree node before splitting.
+Higher values mean flatter trees but more memory per node.")
+
 (defclass btree ()
   ((root       :initarg :root :accessor btree-root
                :documentation "Root node of the tree.")
@@ -79,7 +83,7 @@ previous tree intact for as-of queries."))
   "Create a new empty BTREE with the given KEY-ORDER."
   (make-instance 'btree :root nil :key-order key-order))
 
-(defun btree-empty-p (btree)
+(defmethod btree-empty-p ((btree btree))
   "Return T if BTREE has no entries."
   (null (btree-root btree)))
 
@@ -89,7 +93,7 @@ previous tree intact for as-of queries."))
 ;; the per-element array copying that single inserts incur.  The batch
 ;; is sorted by KEY-LESS-P before insertion.
 
-(defun btree-insert (btree key value)
+(defmethod btree-insert ((btree btree) key value)
   "Insert KEY → VALUE into BTREE and return a new BTREE.
 The original tree is unchanged."
   (let ((new-root (node-insert (btree-root btree) key value)))
@@ -97,7 +101,7 @@ The original tree is unchanged."
                    :root new-root
                    :key-order (btree-key-order btree))))
 
-(defun btree-bulk-insert (btree pairs)
+(defmethod btree-bulk-insert ((btree btree) pairs)
   "Insert a list of (KEY . VALUE) pairs into BTREE and return a new BTREE.
 Pairs are sorted internally.  More efficient than repeated BTREE-INSERT
 because it sorts once and builds leaf nodes in batches."
@@ -233,7 +237,7 @@ with a separator goes to the right child."
             (setf hi mid))))
     lo))
 
-(defun btree-lookup (btree key)
+(defmethod btree-lookup ((btree btree) key)
   "Look up KEY in BTREE and return its value, or NIL if not found."
   (when (btree-root btree)
     (node-lookup (btree-root btree) key)))
@@ -256,7 +260,7 @@ with a separator goes to the right child."
     (when (and (< pos count) (key-equal-p (aref keys pos) key))
       (aref children pos))))
 
-(defun btree-range (btree min max)
+(defmethod btree-range ((btree btree) min max)
   "Return all (key . value) pairs in BTREE with keys in [MIN, MAX]."
   (when (btree-root btree)
     (node-range (btree-root btree) min max)))
@@ -344,7 +348,7 @@ keys, so this always returns T for internal nodes."
                  (key-less-p-or-equal first-key max)))))
       t))
 
-(defun btree-delete (btree key)
+(defmethod btree-delete ((btree btree) key)
   "Remove KEY from BTREE and return a new BTREE.
 The original tree is unchanged.  Does not rebalance - for simplicity,
 deletion only removes from leaf nodes.  Rebalancing is deferred to
@@ -605,10 +609,6 @@ EQUALP for the value position."
   (let ((new (copy-array arr)))
     (setf (aref new pos) item)
     new))
-
-(defparameter *btree-order* 64
-  "Maximum number of children per B-tree node before splitting.
-Higher values mean flatter trees but more memory per node.")
 
 ;;; ── Docstrings for auto-generated accessors ──
 

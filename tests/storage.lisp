@@ -300,6 +300,42 @@ the data payload is incomplete."
              (is (null records))))
       (delete-file-if-exists path))))
 
+(test s3-transport-contract
+  (let ((objects (make-hash-table :test 'equal)))
+    (flet ((fake-aws (args)
+             (let* ((op (second (member "s3api" args :test #'equal)))
+                    (id (second (member "--key" args :test #'equal)))
+                    (file (car (last args)))
+                    (data (gethash id objects)))
+               (cond ((equal op "put-object")
+                      (assert (member "--if-none-match" args :test #'equal))
+                      (if data (values "" "(PreconditionFailed)" 254)
+                          (progn (setf (gethash id objects) (kairos/backup::read-file-bytes file))
+                                 (values "" "" 0))))
+                     ((equal op "list-objects-v2")
+                      (values (format nil "~{~A~^~T~}" (loop for k being the hash-keys of objects collect k))
+                              "" 0))
+                     ((null data) (values "" "(404)" 254))
+                     (t (cond ((equal op "get-object")
+                               (with-open-file (out file :direction :output :if-exists :supersede
+                                                        :element-type '(unsigned-byte 8))
+                                 (write-sequence data out)))
+                              ((equal op "delete-object") (remhash id objects)))
+                        (values "" "" 0))))))
+      (let* ((store (make-s3-block-store "test" :runner #'fake-aws))
+             (data (babel:string-to-octets "task history"))
+             (id (block-store-put store data)))
+        (is (block-id= id (block-store-put store data)))
+        (is (block-store-exists-p store id))
+        (is (equalp data (block-store-get-verified store id)))
+        (is (block-id= id (first (block-store-list store))))
+        (block-store-delete store id)
+        (is (null (block-store-get store id)))
+        (signals error
+          (block-store-exists-p (make-s3-block-store "test" :runner
+                                  (lambda (args) (declare (ignore args)) (values "" "(403)" 254)))
+                                id))))))
+
 (test file-block-store-persists-across-reopen
   "File block store data survives close and reopen."
   (let ((dir (merge-pathnames "kairos-test-blocks-reopen/" uiop:*temporary-directory*)))

@@ -111,6 +111,26 @@ write path materializes the lazy trees it touches."
   (declare (ignore id))
   (incf (store-reads store)))
 
+(test entity-ranges-route-and-merge
+  (let* ((tx (make-p7-db :people 20))
+         (stores (loop repeat 3 collect (make-instance 'counting-store)))
+         (base (transactor-full-db tx))
+         (split (basis-shard base '(10 21) stores))
+         (view (make-basis-view split)))
+    (is (equal "person-10" (getf (view-pull view 10) :person/name)))
+    (is (equal '(0 1 0) (mapcar #'store-reads stores)))
+    (is (equal (all-people (transactor-db tx)) (all-people view)))
+    (is (equal '(9 10 11) (mapcar #'kairos/datom:datom-e
+                                 (view-range-avet view :person/age 29 31))))
+    (let* ((next (apply-transaction split (list (make-datom 3 :person/name "Changed")
+                                               (make-datom 21 :person/name "New")) 21))
+           (flat (basis-evict next (kairos/storage/block:make-memory-block-store))))
+      (is (equal "person-3" (getf (view-pull (db-as-of next 20) 3) :person/name)))
+      (is (equal "Changed" (getf (view-pull (make-basis-view next) 3) :person/name)))
+      (is (equal "New" (getf (view-pull (make-basis-view flat) 21) :person/name)))
+      (is (null (view-lookup-entity view 21))))
+    (signals error (basis-shard base '(21 10) stores))))
+
 (test paging-loads-only-the-search-path
   (let* ((tx (make-p7-db :people 150))
          (hot (transactor-full-db tx))
