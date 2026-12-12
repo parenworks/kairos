@@ -507,15 +507,30 @@ Datalog is the much later, ambitious variant.
 
 **Phase 11 P5 results: 843 checks, 0 fail.**
 
-** P6: API ergonomics
+** P6: API ergonomics [DONE]
 
-- [ ] Entity ID allocation at transact time (Datomic tempid idiom);
-      today callers hand-pick entity ids, the biggest API footgun
-- [ ] TX-REPORT subscribe: push (tx-id, datoms, new-basis) to peers;
-      reactive apps and clean cache invalidation
-- [ ] Pull API with nested pull and reverse refs (:person/_employer)
-- [ ] :explain on Q (expose the join plan and costs)
-- [ ] Full-text index over string values
+- [X] Entity ID allocation at transact time: strings/keywords as
+      tempids, resolved under the transactor lock from a monotonic
+      counter (seeded above the highest WAL-replayed id); ref VALUES
+      naming a tempid resolve to the same allocation; TRANSACT
+      returns the tempid map as its second value. The datom E slot
+      widened to (or integer string symbol) to carry them.
+- [X] TX-REPORT subscribe: ADD-TX-LISTENER / REMOVE-TX-LISTENER,
+      called with (TX-ID DATOMS VIEW) after each commit, outside
+      every lock; listener errors print and never break the commit
+- [X] Pull API (VIEW-PULL): :* and (:*), attribute selection
+      (card-one pulls the bare value), nested refs
+      ((:person/employer :*)), reverse refs (:person/_employer);
+      works on any view (as-of pulls the data as it stood then)
+- [X] :EXPLAIN on Q (and EXPLAIN-QUERY): returns the optimized plan
+      the planner would run
+- [X] Full-text index: words tokenized from string values (lowercase,
+      non-alphanumeric split), folded per transaction alongside the
+      stats; FULLTEXT-SEARCH intersects word sets, then confirms each
+      candidate against the datoms visible in the view, so as-of
+      searches see only the words asserted by then
+
+**Phase 11 P6 results: 871 checks, 0 fail.**
 
 ** P7: scale-out
 

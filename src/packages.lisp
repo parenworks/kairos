@@ -645,6 +645,11 @@ enabling reverse navigation without scanning the EAVT index."))
            #:make-transactor
            #:transact
            #:transactor-group-commit-p
+           #:tempid-p
+           #:resolve-tempids
+           #:transactor-next-entity-id
+           #:add-tx-listener
+           #:remove-tx-listener
            #:transactor-db
            #:transactor-wal
            #:transactor-schema
@@ -693,6 +698,9 @@ enabling reverse navigation without scanning the EAVT index."))
            #:view-lookup-attribute
            #:view-lookup-value
            #:view-range-avet
+           #:view-pull
+           #:fulltext-search
+           #:tokenize-string
            #:view-lookup-ref
            #:transactor-full-db
            #:tx-assert
@@ -838,6 +846,7 @@ evaluation."))
            #:query-plan-variables
            #:query-plan-constants
            #:make-query-plan
+           #:query-plan-p
            #:plan-operations
            #:plan-variables
            #:plan-constants
@@ -936,7 +945,8 @@ stored alongside segments."))
 
 (defpackage #:kairos/query/executor
   (:use #:cl)
-  (:export #:stats-from-db #:execute-plan
+  (:export #:stats-from-db
+           #:explain-query #:execute-plan
            #:execute-plan-streaming
            #:execute-query
            #:result-rows
@@ -993,6 +1003,11 @@ how many datoms are fetched per segment read."))
            #:disconnect
            #:transact
            #:transactor-group-commit-p
+           #:tempid-p
+           #:resolve-tempids
+           #:transactor-next-entity-id
+           #:add-tx-listener
+           #:remove-tx-listener
            #:q
            #:q-first
            #:q-all
@@ -1058,6 +1073,11 @@ executed many times with different inputs."))
                 #:disconnect
                 #:transact
            #:transactor-group-commit-p
+           #:tempid-p
+           #:resolve-tempids
+           #:transactor-next-entity-id
+           #:add-tx-listener
+           #:remove-tx-listener
                 #:q
                 #:q-first
                 #:q-all
@@ -1088,6 +1108,11 @@ executed many times with different inputs."))
            #:disconnect
            #:transact
            #:transactor-group-commit-p
+           #:tempid-p
+           #:resolve-tempids
+           #:transactor-next-entity-id
+           #:add-tx-listener
+           #:remove-tx-listener
            #:q
            #:q-first
            #:q-all

@@ -502,3 +502,258 @@ thread; concurrent valid transactions commit regardless."
              (is (= 1 (length (kairos/storage/wal:wal-read wal)))))
            (kairos/storage/wal:wal-close wal))
       (uiop:delete-file-if-exists path))))
+
+;; ── Tempids and tx listeners (Phase 11 P6) ──
+
+(test tempid-allocates-and-resolves
+  "TRANSACT with a tempid entity allocates a real id, returns the
+mapping as its second value, and the data lands under the allocated
+id."
+  (let ((tx (make-test-transactor)))
+    (multiple-value-bind (view tempids)
+        (kairos/transactor:transact
+         tx (list (kairos/datom:make-datom "alice" :person/name "Alice")))
+      (is (= 1 (length tempids)))
+      (let ((id (cdr (first tempids))))
+        (is (integerp id))
+        (is (= 1 (length (kairos/transactor:view-lookup-entity view id))))
+        (is (string= "Alice"
+                     (kairos/datom:datom-v
+                      (first (kairos/transactor:view-lookup-entity view id)))))))))
+
+(test tempid-ref-values-resolve
+  "A ref value naming a tempid resolves to the same allocated id as
+its entity position: the graph connects."
+  (let ((tx (kairos/transactor:make-transactor
+             :schema (kairos/schema:make-schema
+                      (make-instance 'kairos/schema:attribute
+                        :name :person/name :type kairos/schema:+type-string+
+                        :cardinality kairos/schema:+card-one+)
+                      (make-instance 'kairos/schema:attribute
+                        :name :person/employer :type kairos/schema:+type-ref+
+                        :cardinality kairos/schema:+card-one+)))))
+    (multiple-value-bind (view tempids)
+        (kairos/transactor:transact
+         tx (list (kairos/datom:make-datom "acme" :person/name "Acme")
+                  (kairos/datom:make-datom "alice" :person/name "Alice")
+                  (kairos/datom:make-datom "alice" :person/employer "acme")))
+      (is (= 2 (length tempids)))
+      (let ((acme-id (cdr (assoc "acme" tempids :test #'equal)))
+            (alice-id (cdr (assoc "alice" tempids :test #'equal))))
+        ;; The ref value resolved to acme's id, not the string.
+        (let ((datoms (kairos/transactor:view-lookup-entity view alice-id)))
+          (is (find acme-id datoms :key #'kairos/datom:datom-v)))))))
+
+(test tempids-monotonic-across-transactions
+  "Allocation is monotonic: the second transaction's tempid gets the
+next id."
+  (let ((tx (make-test-transactor)))
+    (multiple-value-bind (_ t1)
+        (kairos/transactor:transact
+         tx (list (kairos/datom:make-datom "a" :person/name "A")))
+      (declare (ignore _))
+      (multiple-value-bind (_ t2)
+          (kairos/transactor:transact
+           tx (list (kairos/datom:make-datom "b" :person/name "B")))
+        (declare (ignore _))
+        (is (= (1+ (cdr (first t1))) (cdr (first t2))))))))
+
+(test tempids-seeded-from-wal-replay
+  "After WAL replay, allocation starts above the highest replayed
+entity id."
+  (let ((path "/tmp/test-tempid-replay.log"))
+    (uiop:delete-file-if-exists path)
+    (unwind-protect
+         (let* ((wal (kairos/storage/wal:make-wal path))
+                (tx (kairos/transactor:make-transactor
+                     :wal wal :schema (make-test-schema))))
+           (kairos/transactor:transact
+            tx (list (kairos/datom:make-datom 100 :person/name "Handpicked")))
+           (kairos/storage/wal:wal-close wal)
+           ;; Reopen: replay seeds the counter above 100.
+           (let* ((wal2 (kairos/storage/wal:make-wal path))
+                  (tx2 (kairos/transactor:make-transactor
+                        :wal wal2 :schema (make-test-schema))))
+             (is (> (kairos/transactor:transactor-next-entity-id tx2) 100))
+             (multiple-value-bind (view tempids)
+                 (kairos/transactor:transact
+                  tx2 (list (kairos/datom:make-datom "fresh" :person/name "F")))
+               (declare (ignore view))
+               (is (> (cdr (first tempids)) 100)))
+             (kairos/storage/wal:wal-close wal2)))
+      (uiop:delete-file-if-exists path))))
+
+(test tempids-through-group-commit
+  "Tempids resolve through the group-commit path too, each
+concurrent submitter getting its own mapping."
+  (let ((tx (make-test-transactor))
+        (box (cons nil nil))
+        (lock (bt:make-lock)))
+    (let ((threads
+            (loop for i below 4
+                  for tag = (format nil "t-~A" i)
+                  collect (bt:make-thread
+                           (lambda ()
+                             (multiple-value-bind (view tempids)
+                                 (kairos/transactor:transact
+                                  tx (list (kairos/datom:make-datom
+                                            tag :person/age i)))
+                               (declare (ignore view))
+                               (bt:with-lock-held (lock)
+                                 (push tempids (car box)))))))))
+      (mapc #'bt:join-thread threads))
+    ;; Four transactions, four mappings, no shared id.
+    (is (= 4 (length (car box))))
+    (let ((ids (mapcar #'cdr (apply #'append (car box)))))
+      (is (= 4 (length (remove-duplicates ids)))))))
+
+(test tx-listener-fires-after-commit
+  "ADD-TX-LISTENER: the listener receives (TX-ID DATOMS VIEW) after
+each commit; REMOVE-TX-LISTENER stops it."
+  (let ((tx (make-test-transactor))
+        (received '()))
+    (let ((listener (lambda (tx-id datoms view)
+                      (declare (ignore view))
+                      (push (cons tx-id (length datoms)) received))))
+      (kairos/transactor:add-tx-listener tx listener)
+      (kairos/transactor:transact
+       tx (list (kairos/datom:make-datom 1 :person/name "Alice")))
+      (kairos/transactor:transact
+       tx (list (kairos/datom:make-datom 2 :person/name "Bob")))
+      (is (= 2 (length received)))
+      (is (= 1 (cdar received)))
+      (kairos/transactor:remove-tx-listener tx listener)
+      (kairos/transactor:transact
+       tx (list (kairos/datom:make-datom 3 :person/name "Carol")))
+      (is (= 2 (length received))))))
+
+(test tx-listener-error-contained
+  "A listener that errors neither breaks the commit nor stops the
+other listeners."
+  (let ((tx (make-test-transactor))
+        (ok-received 0))
+    (kairos/transactor:add-tx-listener tx (lambda (&rest _) (error "boom")))
+    (kairos/transactor:add-tx-listener
+     tx (lambda (&rest _) (declare (ignore _)) (incf ok-received)))
+    (let ((view (kairos/transactor:transact
+                 tx (list (kairos/datom:make-datom 1 :person/name "A")))))
+      (is (= 1 (length (kairos/transactor:view-lookup-entity view 1))))
+      (is (= 1 ok-received)))))
+
+;; ── Pull, explain, fulltext (Phase 11 P6) ──
+
+(defun make-pull-schema ()
+  (kairos/schema:make-schema
+   (make-instance 'kairos/schema:attribute
+     :name :person/name :type kairos/schema:+type-string+
+     :cardinality kairos/schema:+card-one+)
+   (make-instance 'kairos/schema:attribute
+     :name :company/name :type kairos/schema:+type-string+
+     :cardinality kairos/schema:+card-one+)
+   (make-instance 'kairos/schema:attribute
+     :name :person/employer :type kairos/schema:+type-ref+
+     :cardinality kairos/schema:+card-one+)))
+
+(defun make-pull-db ()
+  (let ((tx (kairos/transactor:make-transactor :schema (make-pull-schema))))
+    (kairos/transactor:transact
+     tx (list (kairos/datom:make-datom 100 :company/name "Acme")))
+    (kairos/transactor:transact
+     tx (list (kairos/datom:make-datom 1 :person/name "Alice")
+              (kairos/datom:make-datom 1 :person/employer 100)))
+    tx))
+
+(test pull-star-returns-all-attributes
+  "PULL with :* returns every attribute as a flat plist."
+  (let ((view (kairos/transactor:transactor-db (make-pull-db))))
+    (let ((result (kairos/transactor:view-pull view 1 :*)))
+      (is (equal '(:person/name "Alice" :person/employer 100) result)))))
+
+(test pull-pattern-selects-attributes
+  "PULL with a pattern list returns only the named attributes."
+  (let ((view (kairos/transactor:transactor-db (make-pull-db))))
+    (let ((result (kairos/transactor:view-pull
+                   view 1 '(:person/name))))
+      (is (equal '(:person/name "Alice") result)))))
+
+(test pull-nested-refs
+  "PULL follows ref values into nested plists."
+  (let ((view (kairos/transactor:transactor-db (make-pull-db))))
+    (let ((result (kairos/transactor:view-pull
+                   view 1 '((:person/employer :*)))))
+      (is (equal '(:person/employer ((:company/name "Acme"))) result)))))
+
+(test pull-reverse-refs
+  "PULL with :ns/_attr finds the entities referencing this one."
+  (let ((view (kairos/transactor:transactor-db (make-pull-db))))
+    (let ((result (kairos/transactor:view-pull
+                   view 100 '(:company/name :person/_employer))))
+      (is (equal '(:company/name
+                   "Acme"
+                   :person/_employer
+                   ((:person/name "Alice" :person/employer 100)))
+                 result)))))
+
+(test explain-returns-the-plan
+  "EXPLAIN-QUERY returns the optimized plan: the join tree with its
+scans, not results."
+  (let* ((tx (make-test-transactor))
+         (plan (kairos/query/executor:explain-query
+                '(q :select (?name)
+                    :where ((?p :person/name ?name)
+                            (> ?age 25)))
+                :db (kairos/transactor:transactor-db tx))))
+    (is (kairos/query/compiler:query-plan-p plan))))
+
+(test q-explain-through-the-macro
+  "The Q macro's :EXPLAIN T routes to the plan."
+  (let ((tx (make-test-transactor)))
+    (kairos/api:with-db ("/tmp/test-q-explain"
+                         :schema (make-test-schema))
+      (kairos/api:transact
+       (list (kairos/datom:make-datom 1 :person/name "Alice")))
+      (let ((plan (kairos/api:q :select (?name)
+                                :where ((?p :person/name ?name))
+                                :explain t)))
+        (is (kairos/query/compiler:query-plan-p plan))))))
+
+(test fulltext-indexes-and-searches
+  "String values index by word; FULLTEXT-SEARCH intersects the
+entity sets for every query word."
+  (let ((tx (kairos/transactor:make-transactor :schema (make-test-schema))))
+    (kairos/transactor:transact
+     tx (list (kairos/datom:make-datom 1 :person/name "Alice Smith")
+              (kairos/datom:make-datom 2 :person/name "Bob Smith")))
+    (let ((view (kairos/transactor:transactor-db tx)))
+      ;; One word: both Smiths.
+      (is (= 2 (length (kairos/transactor:fulltext-search view "smith"))))
+      ;; Both words: only Alice.
+      (is (equal '(1) (kairos/transactor:fulltext-search
+                       view '("alice" "smith"))))
+      ;; Attribute filter.
+      (is (= 2 (length (kairos/transactor:fulltext-search
+                        view "smith" :attribute :person/name)))))))
+
+(test fulltext-retraction-removes
+  "A retraction drops the entity from the word sets."
+  (let ((tx (kairos/transactor:make-transactor :schema (make-test-schema))))
+    (kairos/transactor:transact
+     tx (list (kairos/datom:make-datom 1 :person/name "Unique Words")))
+    (kairos/transactor:transact
+     tx (list (kairos/datom:make-datom 1 :person/name "Unique Words" 0 nil)))
+    (is (null (kairos/transactor:fulltext-search
+               (kairos/transactor:transactor-db tx) "unique")))))
+
+(test fulltext-as-of-search
+  "An as-of view searches the words visible at that transaction."
+  (let ((tx (kairos/transactor:make-transactor :schema (make-test-schema))))
+    (kairos/transactor:transact
+     tx (list (kairos/datom:make-datom 1 :person/name "Alice Words")))
+    (let ((before (kairos/transactor:transactor-db tx)))
+      (kairos/transactor:transact
+       tx (list (kairos/datom:make-datom 2 :person/name "Bob Words")))
+      ;; As of tx 1: only Alice's words are searchable.
+      (let ((as-of (kairos/transactor:db-as-of before 1)))
+        (is (equal '(1) (kairos/transactor:fulltext-search
+                         as-of "words")))
+        (is (null (kairos/transactor:fulltext-search as-of "bob")))))))

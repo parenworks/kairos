@@ -85,3 +85,19 @@ of each transaction. Symptom signature: per-batch aggregation that
 keeps only the final element = check for an NREVERSE'd list being
 read through its original binding. Never read a list after passing it
 to NREVERSE; use REVERSE (copying) or read the reversed binding only.
+
+## FLET vs LABELS (found via the Pull API, 2026-12-12)
+
+A FLET binding calling a sibling FLET binding (attr-value-one
+calling attr-values) compiles the inner call as a GLOBAL function
+reference: undefined at runtime, while the source reads perfectly
+and the reader-side structure inspection agrees. Chased ghosts
+through stale-FASL theories, cache purges, and reader probes for an
+hour. When a local helper calls another local helper: LABELS.
+Symptom signature: "undefined function" for a name that IS a local
+binding, called only from inside a sibling.
+
+Also: TOKENIZE-STRING classified with the downcased char but
+collected (subseq s ...) of the ORIGINAL string: words stored
+capitalized while searches tokenize lowercase. Classification and
+collection must use the same string.

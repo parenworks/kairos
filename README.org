@@ -40,6 +40,11 @@ engine.
   when WAL exceeds a configurable size threshold.
 - *Group commit* :: concurrent transaction submissions batch into a
   single WAL fsync.
+- *API ergonomics* :: temporary entity ids (strings or keywords
+  resolved at commit, with ref values resolving to the same
+  allocation), transaction report listeners, the Pull API
+  (attribute selection, nested refs, reverse refs), :EXPLAIN on Q,
+  and a full-text word index with search over any view.
 - *Operational polish* :: connection pooling for wire clients
   (bounded, fail-fast, never queued), a query result cache keyed by
   (query form, basis tx-id) cleared wholesale when a transaction
@@ -306,7 +311,7 @@ the generated reference, so the gap is always visible.
 * Status
 
 Kairos is feature-complete through Phase 10 P4 (security hardening +
-WAL checkpointing) with 843 passing tests.  See =TODO.org= for the
+WAL checkpointing) with 871 passing tests.  See =TODO.org= for the
 full task list and progress.
 
 * License

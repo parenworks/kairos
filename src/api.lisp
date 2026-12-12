@@ -122,6 +122,20 @@ ARGS is a property list with keys:
   :order-by - ordering
 
 Returns a list of result rows."
+  (let ((explain-p (and (evenp (length args))
+                        (getf args :explain))))
+    (when explain-p
+      (return-from q
+        `(progn
+           (unless *peer*
+             (error "No peer connected; call CONNECT first."))
+           (kairos/query/executor:explain-query
+            ',(cons 'q (loop for (k v) on args by #'cddr
+                             unless (eq k :explain)
+                               append (list k v)))
+            :db (kairos/peer:peer-db *peer*)
+            :rules *rule-db*
+            :schema (kairos/peer:peer-schema *peer*))))))
   (multiple-value-bind (clean-args view-kind view-value)
       (split-view-options args)
     (let ((db-expr (case view-kind

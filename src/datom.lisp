@@ -38,7 +38,7 @@ Datoms are immutable.  Two datoms are equal (by DATOM=) when all five
 slots match.  For indexing, datoms are sorted by one of four key
 functions (EAVT, AEVT, AVET, VAET) depending on which covering index
 they participate in."
-  (e 0 :type (unsigned-byte 64))
+  (e 0 :type (or (unsigned-byte 64) string symbol))
   (a nil :type symbol)
   (v nil :type t)
   (tx 0 :type (unsigned-byte 64))

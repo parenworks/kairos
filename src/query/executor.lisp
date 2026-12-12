@@ -102,6 +102,18 @@ SLOT: generator - a closure that returns the next batch of rows, or NIL."
                (incf count)))
     count))
 
+(defun explain-query (query &key db rules stats schema)
+  "Parse, compile, and optimize a Datalog QUERY, returning the plan
+instead of executing it: the operation tree the planner chose, with
+the join order, the selected indexes, and any pushed-down ranges.
+Takes the same arguments as EXECUTE-QUERY (the Q macro's :EXPLAIN T
+routes here), so an explained plan is exactly the plan that would
+run."
+  (let* ((stats (or stats (stats-from-db db)))
+         (parsed (kairos/query/parser:parse-query query))
+         (plan (kairos/query/compiler:compile-query parsed schema)))
+    (kairos/query/planner:optimize-plan plan stats)))
+
 (defun execute-query (query &key db rules stats schema)
   "Parse, compile, plan, and execute a Datalog QUERY in one call.
 This is the convenience entry point; for repeated queries, use
