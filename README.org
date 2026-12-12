@@ -34,23 +34,20 @@ engine.
 - *TLS wire protocol* :: encrypted client-server connections via
   cl+ssl, with token-based authentication and role-based access
   control (admin, read-write, read-only).
-- *WAL checkpointing* :: periodic checkpoints serialize the full
-  database basis to disk, allowing WAL truncation.  Keeps startup
-  time bounded regardless of transaction history.  Automatic rotation
-  when WAL exceeds a configurable size threshold.
-- *Group commit* :: concurrent transaction submissions batch into a
-  single WAL fsync.
-- *Paged segments* :: BASIS-EVICT serializes a basis's four index
-  B-trees into the content-addressed block store and replaces them
-  with lazy proxies that materialize on first access (the buffer-pool
-  idea from Database Internals adapted: the store is the pool, block
-  ids are page numbers, and immutable trees need no dirty-page
-  writeback). Databases larger than the heap: evict what you are not
-  reading, pay only for what you touch.
-- *History excision* :: EXCISE-HISTORY-BEFORE drops the transaction
-  history below a threshold while preserving the current state
-  (still-current datoms are re-stamped at the threshold); bounded
-  retention and regulatory deletion.
+- *WAL checkpointing* :: serialize the schema and full datom history
+  before rotating the log. This reduces replay work but recovery
+  still rebuilds indexes from the checkpoint.
+- *Group commit* :: concurrent submissions can share a WAL fsync.
+  Each caller gets its own transaction id and view. The writer
+  publishes the batch only after sync succeeds. Use MAKE-TRANSACTOR
+  :GROUP-COMMIT NIL for per-transaction sync.
+- *Paged snapshots* :: BASIS-EVICT stores immutable B-tree nodes as
+  content-addressed blocks. Reads verify and load pages on demand.
+  :CACHE-CAPACITY bounds cached child pages per snapshot, not total
+  memory. Loaded roots, metadata and full-text candidates stay resident.
+- *History excision* :: EXCISE-HISTORY-BEFORE returns a new basis
+  preserving every as-of state from the cutoff through the original
+  head. It does not erase old snapshots, logs, checkpoints or backups.
 - *API ergonomics* :: temporary entity ids (strings or keywords
   resolved at commit, with ref values resolving to the same
   allocation), transaction report listeners, the Pull API
@@ -73,12 +70,8 @@ engine.
   transactions commit.  The planner estimates selectivity from real
   numbers, reorders joins most-selective-first, and pushes comparison
   predicates on a scan's value into AVET range scans: (> ?age 30)
-  narrows the scan instead of filtering after the join.  One leader appends every pending transaction and
-  syncs once for the whole batch, so N concurrent transactions pay
-  one disk flush instead of N.  Validation stays in the submitting
-  thread, each transaction keeps its own id, basis view, and
-  durability guarantee.  On by default; MAKE-TRANSACTOR
-  :GROUP-COMMIT NIL keeps the original per-transaction fsync path.
+  narrows the scan and retains the strict comparison. Statistics
+  inform cost estimates, not which values a query can return.
 
 * Quick start
 
@@ -95,8 +88,8 @@ engine.
     (:person/email :db.type/string :db.card/one :unique :identity)
     (:person/employer :db.type/ref :db.card/one)))
 
-;; Connect to (or create) a database, passing the schema
-(kairos:connect "/data/mydb" :schema *schema*)
+;; A file path persists writes. Use :memory for a disposable database.
+(kairos:connect "mydb.log" :schema *schema*)
 
 ;; Transact some data
 (kairos:transact
@@ -138,6 +131,30 @@ engine.
 (kairos:disconnect)
 #+end_src
 
+* Operating a local database
+
+=kairos:connect= takes a WAL filename, not a directory. Use a unique
+basename for each database: =mydb.log= and =mydb.wal= both resolve to
+=mydb.ckpt=. Open only one writer per database, including across
+processes. Submit concurrent work to that one transactor.
+
+Pass the original =:schema= on reopen. A checkpoint can supply it,
+but the WAL alone does not record cardinalities. Opening a nonempty
+WAL through CONNECT without a schema or checkpoint signals an error.
+
+If a WAL write or sync fails, the writer stops accepting writes.
+Close and reopen, then check the recovered state before retrying.
+A complete record may have reached disk even if the caller saw an
+error. A partial final frame leaves the complete prefix readable but
+blocks appends and rotation. Preserve the files before manual recovery.
+
+Pool capacity includes idle, borrowed and opening connections.
+=kairos/pool:pool-exhausted= signals immediately at capacity. Use
+=kairos/pool:close-pool= to close idle connections and retire the
+others on return. STOP-SERVER releases the port, but idle wire handlers
+may remain blocked until their client sends data or disconnects.
+They cannot serve a new request after restart.
+
 * Security
 
 Kairos supports two layers of cryptographic protection:
@@ -145,9 +162,9 @@ Kairos supports two layers of cryptographic protection:
 ** Encryption at rest
 
 The WAL and block store can be transparently encrypted using
-AES-256-CTR with HMAC-SHA256 authentication (encrypt-then-MAC).  This
-satisfies regulatory requirements for data-at-rest protection
-(HIPAA, SOC2, GDPR).
+AES-256-CTR with HMAC-SHA256 authentication (encrypt-then-MAC).
+Checkpoint files are plaintext even when WAL encryption is enabled.
+Protect checkpoints, backups and exports separately.
 
 #+begin_src lisp
 ;; Load the crypto module
@@ -233,7 +250,7 @@ WAL records to be truncated.
    :schema *schema*))
 ;; Loads checkpoint (if any), replays only post-checkpoint WAL records
 
-;; Automatic rotation: checkpoint+truncate when WAL exceeds 64 MB
+;; Call periodically to rotate when the WAL exceeds 64 MB
 (kairos/checkpoint:maybe-rotate-wal *tx*)
 ;; => T if rotation occurred, NIL otherwise
 
@@ -246,6 +263,14 @@ The checkpoint file sits next to the WAL (=mydb.ckpt= next to
 replays only WAL records with tx-id > checkpoint tx-id.  Time-travel
 queries work correctly after recovery because all datoms (including
 retractions) are serialized in the checkpoint.
+
+Rotation holds the writer lock and syncs a replacement checkpoint
+and its directory before replacing the WAL. For a file-level backup,
+stop writes, close the database and preserve the checkpoint and WAL
+together, plus any external block store. Test recovery on a separate
+copy. The v1 BACKUP-TO-FILE format requires a complete WAL starting
+at transaction 1. It refuses a rotated log rather than silently
+omitting checkpointed transactions.
 
 See =docs/API.org= for the full =kairos/checkpoint= API reference.
 
@@ -321,9 +346,9 @@ the generated reference, so the gap is always visible.
 
 * Status
 
-Kairos is feature-complete through Phase 10 P4 (security hardening +
-WAL checkpointing) with 888 passing tests.  See =TODO.org= for the
-full task list and progress.
+Kairos is experimental. The Phase 12 reliability pass has 1,020
+passing FiveAM checks. See =TODO.org= for verification and open
+work, including power-loss testing and checkpoint-aware backups.
 
 * Acknowledgments
 
@@ -331,7 +356,7 @@ Kairos's storage layer stands on ideas laid out in /Database
 Internals: A Deep Dive into How Distributed Data Systems Work/ by
 Alex Petrov (O'Reilly, 2019). The B-tree page layout, the
 page/segment split between in-memory and on-disk structures, the
-content-addressed block store, and the upcoming paged-segment work
+content-addressed block store, and the paged snapshot design
 (segments loaded on demand through a bounded cache, in the spirit of
 the buffer pool) all follow the book's treatment of storage engines.
 Our thanks to Alex Petrov for the rare book that explains not just

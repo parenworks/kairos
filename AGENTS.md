@@ -12,7 +12,7 @@ via the `github-parenworks` SSH alias. Owner: Glenn. AGPL-3.0.
   messages, chat):** NO em-dashes and NO double hyphens. Use single
   hyphens. Em-dashes and double hyphens appear ONLY inside literal
   CLI flags and code examples where the syntax requires them.
-- Full roadmap and sequencing lives in TODO.org, "Phase 11: roadmap".
+- Full roadmap and sequencing lives in TODO.org, including Phase 12.
   The north-star application is a gilt-style TUI project management
   app built on kairos.
 
@@ -20,7 +20,7 @@ via the `github-parenworks` SSH alias. Owner: Glenn. AGPL-3.0.
 
 - Load: `sbcl --non-interactive --eval '(push #p"~/SourceCode/kairos/" asdf:*central-registry*)' --eval '(ql:quickload :kairos)'`
 - Full test suite: load `:kairos/tests` then `(fiveam:run! :kairos)`.
-  730 checks as of 2026-12-12; keep the count in README.org and
+  1,020 checks after the Phase 12 reliability pass; keep README.org and
   TODO.org updated when it changes.
 - A quick API smoke test pattern lives in the conversation history:
   connect with `:schema`, transact, query with `:in (:as-of N)`.
@@ -54,7 +54,7 @@ via the `github-parenworks` SSH alias. Owner: Glenn. AGPL-3.0.
   committed in a "Documentation update") was untracked AND history-
   rewritten away with git filter-branch. GitHub still has it until
   the rewritten history is force-pushed.
-- Next in sequence: Phase 11 P2, multi-threaded read serving.
+- See Phase 12 in TODO.org for current reliability work.
 - Group commit landed (P1): see TODO.org. 746 checks green. The
   group path also fixed a latent stale-view bug (the transactor db
   slot now republishes per transaction under both paths).
@@ -63,9 +63,8 @@ via the `github-parenworks` SSH alias. Owner: Glenn. AGPL-3.0.
 
 The installed bordeaux-threads (v0.9.4) condition variables offer
 only CONDITION-NOTIFY (wake one) and CONDITION-WAIT. Group commit
-works around it: one notify per completed pending, issued under the
-batch lock, which wakes distinct waiters. Fine for per-transaction
-completions (notifies scale linearly with commits).
+uses one condition variable per submission. Completion wakes the
+specific waiter; leader handoff wakes a queued submitter.
 
 Avoid designs that NEED wake-all semantics (worker shutdown, global
 invalidation) or use wake-chaining / generation counters carefully.

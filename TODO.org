@@ -473,8 +473,8 @@ Datalog is the much later, ambitious variant.
 - [X] KAIROS/EXPORT: EXPORT-DATOMS-CSV (the faithful dump with tx
       and added columns), EXPORT-ENTITIES-CSV (the wide pivot: one
       row per entity, one column per attribute, slashes to
-      underscores, lowercase names, latest assertion per cell,
-      retractions leave no cell), both through the view layer so
+      underscores, lowercase names, active values joined per cell),
+      both through the view layer so
       as-of/since/history exports are just a different DB argument
 - [X] EXPORT-DUCKDB: writes both CSVs, then builds the DuckDB file
       through the CLI when present (CREATE OR REPLACE TABLE ... AS
@@ -490,8 +490,8 @@ Datalog is the much later, ambitious variant.
 ** P5: operational polish (was Phase 10 P5) [DONE]
 
 - [X] Connection pooling for wire clients (KAIROS/POOL): bounded,
-      factory-driven, live-checked; dead connections are dropped on
-      return, callers beyond capacity get a fresh unpooled connection
+      factory-driven, live-checked; dead connections are closed on
+      return, callers beyond capacity receive POOL-EXHAUSTED
       (fail fast, never queue); WITH-POOLED returns on normal and
       error exits
 - [X] Query result caching (wire server, SERVE-QUERY): an equal hash
@@ -534,18 +534,12 @@ Datalog is the much later, ambitious variant.
 
 ** P7: scale-out [PARTIAL: paged segments + excision done]
 
-- [X] Paged segments (KAIROS/PAGING): BASIS-EVICT serializes the four
-      index B-trees into the content-addressed block store and swaps
-      in LAZY-BTREE proxies; BTREE-ROOT's :AROUND materializes on
-      first access, transparently for lookup/range/insert. Bases
-      kept for time travel or peers can be evicted: a database
-      larger than the heap, paying only for the trees read. The
-      buffer-pool idea from Database Internals (Petrov) adapted:
-      the store is the pool, block ids are page numbers, immutable
-      trees need no writeback
+- [X] Paged segments (KAIROS/PAGING): BASIS-EVICT stores B-tree
+      nodes as verified content-addressed pages. Roots load on first
+      access. A bounded LRU serves child pages across all four indexes.
 - [X] History excision (KAIROS/EXCISION): EXCISE-HISTORY-BEFORE
-      drops history below a threshold, re-stamping still-current
-      datoms at it; stats and fulltext re-fold over the survivors
+      builds a baseline at the cutoff, retaining later changes and
+      the original head; stats and fulltext re-fold over the survivors
 - [ ] S3 block backend: the generic BLOCK-STORE protocol already
       accepts a new backend (GET/PUT/EXISTS/DELETE/LIST); an S3
       implementation is HTTP plumbing over the existing interface
@@ -553,6 +547,31 @@ Datalog is the much later, ambitious variant.
       where real access patterns will shape the partitioning
 
 **Phase 11 P7 (first half) results: 888 checks, 0 fail.**
+
+* Phase 12: correctness and reliability [IN PROGRESS]
+
+- [X] Public WAL persistence and explicit :memory mode. Restore
+      schema from checkpoints, counters, search and statistics.
+- [X] Stage FIFO batches privately, sync before publication, notify
+      each submitter separately and allow reentrant listeners.
+- [X] Compare optimized ranges with unoptimized execution. Preserve
+      historical searches, retained states and repeatable eviction.
+- [X] Stabilize Pull and export cardinality, bound the connection
+      pool, cache empty results and isolate server generations.
+- [X] Serialize checkpoint rotation with writes, sync replacements,
+      reject malformed WAL records and prevent appends after torn tails.
+- [X] Restore registration of 12 nested FiveAM tests. Three fresh
+      SBCL runs each passed 1,020 checks with no failures or skips.
+      Separate model check (seed 214): 400 transactions, 24 entities,
+      16 reopens, eight rotations and 9,600 matching historical states.
+- [ ] Test process death and power loss at WAL and rename boundaries.
+      Add integrity checks for plaintext records and a torn-tail repair tool.
+- [ ] Add checkpoint-aware backup and restore. Version 1 refuses
+      incomplete WAL archives. Checkpoints are not encrypted.
+- [ ] Enforce exclusive writer ownership across processes and persist
+      schema identity for independent WAL replay.
+- [ ] Bound idle wire handler lifetime and measure memory, write latency
+      and recovery time against application-sized workloads.
 
 ** North star: a gilt-style TUI project management application
 
