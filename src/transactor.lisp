@@ -29,7 +29,7 @@ an eq hash of attribute name to a plist (:count n :min x :max y).
 COUNT tracks active assertions; MIN and MAX are the extremes seen
 (numbers or strings; other value types carry no range). Retractions
 decrement the count; the range is a monotone approximation, good
-enough for estimation and predicate pushdown bounds."))
+enough for estimation, never used to exclude results."))
   (:documentation
    "A database basis: an immutable snapshot of the database at a specific
 transaction.  The transactor publishes a new basis after each committed
@@ -172,7 +172,7 @@ tx is greater than the datom's tx and within the view's range."
 (defun view-scan-datoms (view)
   "Return all visible datoms in VIEW by scanning the EAVT index."
   (let* ((eavt (basis-view-index view :eavt))
-         (all (kairos/index/eavt:eavt-range eavt 0 most-positive-fixnum)))
+         (all (kairos/index/eavt:eavt-range eavt 0 (1- (ash 1 64)))))
     (view-filter-datoms all view)))
 
 ;; ── View-aware index lookups ──

@@ -55,29 +55,53 @@ SCHEMA is the schema at the checkpoint point."
 
 ;; ── Create checkpoint ──
 
-(defun create-checkpoint (transactor &key (path nil path-supplied-p))
+(defun create-checkpoint (transactor &key path)
   "Create a checkpoint of TRANSACTOR's current basis.
 Writes all datoms from the EAVT index (which contains all datoms) plus
 the schema to a checkpoint file.  Returns the checkpoint's tx-id.
 
 PATH overrides the default checkpoint path (derived from the WAL path).
 If the transactor has no WAL, PATH must be supplied."
+  (bt:with-lock-held ((kairos/transactor::transactor-lock transactor))
+    (write-current-checkpoint transactor path)))
+
+(defun write-current-checkpoint (transactor path)
+  (when (kairos/transactor::transactor-write-failure transactor)
+    (error "Reopen the database before checkpointing an uncertain WAL."))
   (let* ((full-db (kairos/transactor:transactor-full-db transactor))
          (tx-id (kairos/transactor:basis-tx-id full-db))
          (schema (kairos/transactor:basis-schema full-db))
          (wal (kairos/transactor:transactor-wal transactor))
-         (ckpt-path (if path-supplied-p
-                        path
-                        (when wal
-                          (checkpoint-path (kairos/storage/wal:wal-path wal))))))
+         (ckpt-path (or path (and wal (checkpoint-path (kairos/storage/wal:wal-path wal))))))
     (unless ckpt-path
       (error "Cannot create checkpoint: transactor has no WAL and no PATH supplied."))
+    (when (and wal (kairos/storage/wal::wal-incomplete-p wal))
+      (error "Recover the incomplete WAL before checkpointing."))
+    (when (and wal (equal (truename (kairos/storage/wal:wal-path wal)) (probe-file ckpt-path)))
+      (error "Checkpoint and WAL must be different files."))
     ;; Get all datoms from the EAVT index (contains all datoms)
     (let ((all-datoms (kairos/index/eavt:eavt-range
                        (kairos/transactor:basis-index full-db :eavt)
-                       0 most-positive-fixnum)))
+                       0 (1- (ash 1 64)))))
       (write-checkpoint-file ckpt-path tx-id schema all-datoms)
       tx-id)))
+
+(defmacro with-durable-replacement ((out path) &body body)
+  "Sync a sibling file before atomically replacing the old one. Sync
+the directory before permitting a dependent operation such as rotation."
+  (let ((tmp (gensym "TEMP")) (target (gensym "TARGET")))
+    `(let ((,target (merge-pathnames ,path)))
+       (ensure-directories-exist ,target)
+       (uiop:with-temporary-file
+           (:pathname ,tmp :stream ,out :direction :output :keep t
+            :directory (uiop:pathname-directory-pathname ,target)
+            :element-type '(unsigned-byte 8))
+         ,@body
+         (finish-output ,out)
+         (sb-posix:fsync (sb-sys:fd-stream-fd ,out))
+         :close-stream
+         (sb-posix:rename (namestring ,tmp) (namestring ,target))
+         (kairos/storage/wal::sync-parent-directory ,target)))))
 
 (defun write-checkpoint-file (path tx-id schema datoms)
   "Write a checkpoint file to PATH.
@@ -88,11 +112,7 @@ Format:
   [8-byte schema-size] [schema bytes (cl-conspack)]
   [8-byte datom-count]
   [for each datom: encode-datom]"
-  (ensure-directories-exist path)
-  (with-open-file (out path :direction :output
-                       :element-type '(unsigned-byte 8)
-                       :if-exists :supersede
-                       :if-does-not-exist :create)
+  (with-durable-replacement (out path)
     ;; Magic
     (write-uint32 out +checkpoint-magic+)
     ;; Version
@@ -114,10 +134,16 @@ Format:
 
 ;; ── Load checkpoint ──
 
+(defun checkpoint-bytes (in count)
+  (when (> count (- (file-length in) (file-position in)))
+    (error "Incomplete checkpoint field."))
+  (let ((bytes (make-array count :element-type '(unsigned-byte 8))))
+    (unless (= count (read-sequence bytes in)) (error "Truncated checkpoint."))
+    bytes))
+
 (defun load-checkpoint (path)
   "Load a checkpoint from PATH.
-Returns a CHECKPOINT struct with tx-id, datoms, and schema, or NIL if
-the file does not exist or is invalid."
+Returns NIL for an absent checkpoint. Invalid or truncated files signal an error."
   (when (probe-file path)
     (with-open-file (in path :element-type '(unsigned-byte 8))
       ;; Magic
@@ -132,20 +158,18 @@ the file does not exist or is invalid."
       (let ((tx-id (read-uint64 in)))
         ;; Schema
         (let* ((schema-size (read-uint64 in))
-               (schema-bytes (make-array schema-size :element-type '(unsigned-byte 8)))
-               (_ (read-sequence schema-bytes in))
+               (schema-bytes (checkpoint-bytes in schema-size))
                (schema (decode-schema-from-checkpoint
                         (conspack:decode schema-bytes))))
-          (declare (ignore _))
           ;; Datoms
           (let* ((count (read-uint64 in))
-                 (datoms (make-array count :fill-pointer 0 :adjustable t)))
+                 (datoms (make-array (min count 1024) :fill-pointer 0 :adjustable t)))
             (dotimes (i count)
               (let* ((dlen (read-uint32 in))
-                     (dbuf (make-array dlen :element-type '(unsigned-byte 8)))
-                     (_ (read-sequence dbuf in)))
-                (declare (ignore _))
+                     (dbuf (checkpoint-bytes in dlen)))
                 (vector-push-extend (kairos/datom:decode-datom dbuf) datoms)))
+            (unless (= (file-position in) (file-length in))
+              (error "Unexpected trailing checkpoint data."))
             (make-checkpoint :tx-id tx-id :datoms datoms :schema schema)))))))
 
 ;; ── WAL truncation ──
@@ -153,7 +177,9 @@ the file does not exist or is invalid."
 (defun truncate-wal (wal checkpoint-tx-id)
   "Truncate WAL records with tx-id <= CHECKPOINT-TX-ID.
 Rewrites the WAL file keeping only records with tx-id > CHECKPOINT-TX-ID.
-The WAL must be closed before calling this function."
+The caller must serialize this operation with writes."
+  (when (kairos/storage/wal::wal-incomplete-p wal)
+    (error "Refusing to rotate a WAL with a partial record."))
   (let ((path (kairos/storage/wal:wal-path wal))
         (original-next-id (kairos/storage/wal::wal-next-id wal)))
     (when (probe-file path)
@@ -166,12 +192,9 @@ The WAL must be closed before calling this function."
           ;; Close the WAL if open
           (kairos/storage/wal:wal-close wal)
           ;; Rewrite the file with only kept records
-          (with-open-file (out path :direction :output
-                               :element-type '(unsigned-byte 8)
-                               :if-exists :supersede
-                               :if-does-not-exist :create)
+          (with-durable-replacement (out path)
             (dolist (record kept)
-              (let* ((encoded (encode-tx-record-for-truncation record))
+              (let* ((encoded (kairos/storage/wal::encode-tx-record record))
                      (payload (if (kairos/storage/wal:wal-encryption-key wal)
                                   (kairos/crypto:encrypt encoded (kairos/storage/wal:wal-encryption-key wal))
                                   encoded)))
@@ -193,23 +216,23 @@ The WAL must be closed before calling this function."
 
 ;; ── Checkpoint + truncate ──
 
-(defun checkpoint-and-truncate (transactor &key (path nil path-supplied-p))
+(defun checkpoint-and-truncate (transactor &key path)
   "Create a checkpoint and truncate the WAL in one operation.
+If PATH is supplied, also save the checkpoint at the standard recovery path.
 Returns (VALUES checkpoint-tx-id records-kept records-removed)."
-  (let* ((wal (kairos/transactor:transactor-wal transactor))
-         (ckpt-path (if path-supplied-p
-                        path
-                        (when wal
-                          (checkpoint-path (kairos/storage/wal:wal-path wal))))))
-    (unless ckpt-path
-      (error "Cannot checkpoint: transactor has no WAL and no PATH supplied."))
-    ;; 1. Create the checkpoint
-    (let ((tx-id (create-checkpoint transactor :path ckpt-path)))
-      ;; 2. Truncate the WAL (if present) and return results
+  (bt:with-lock-held ((kairos/transactor::transactor-lock transactor))
+    (let* ((wal (kairos/transactor:transactor-wal transactor))
+           (tx-id (write-current-checkpoint transactor path)))
       (if wal
-          (multiple-value-bind (kept total)
-              (truncate-wal wal tx-id)
-            (values tx-id kept (- total kept)))
+          (progn
+            ;; Recovery only looks at the standard path. Never rotate
+            ;; against a checkpoint that CONNECT cannot discover.
+            (when (and path (not (equal (truename path)
+                                        (probe-file (checkpoint-path (kairos/storage/wal:wal-path wal))))))
+              (write-current-checkpoint transactor nil))
+            (multiple-value-bind (kept total)
+                (truncate-wal wal tx-id)
+              (values tx-id kept (- total kept))))
           (values tx-id 0 0)))))
 
 ;; ── Recovery from checkpoint ──
@@ -241,6 +264,8 @@ checkpoint's schema is used (or an empty schema if no checkpoint)."
            (dolist (record (kairos/storage/wal:wal-read wal))
              (let ((id (kairos/storage/wal:tx-record-id record)))
                (when (> id cutoff)
+                 (unless (= id (1+ (kairos/transactor:basis-tx-id base)))
+                   (error "Missing checkpoint or transaction before WAL record ~D." id))
                  (setf base (kairos/transactor:apply-transaction
                              base (kairos/storage/wal:tx-record-datoms record) id)))))
            ;; A completely rotated WAL has no record from which to infer this.
@@ -351,21 +376,6 @@ Same format as backup's encode-schema-for-backup."
                                     :history (getf a :history)
                                     :doc (getf a :doc)))
                    attrs))))
-
-;; ── TX record encoding for truncation ──
-
-(defun encode-tx-record-for-truncation (record)
-  "Encode a TX-RECORD for rewriting during WAL truncation.
-Delegates to the WAL's internal encoder."
-  (declare (optimize (speed 3) (safety 0)))
-  (let ((datoms (kairos/storage/wal:tx-record-datoms record))
-        (count (length (kairos/storage/wal:tx-record-datoms record))))
-    (kairos/storage/wal::concatenate-octets
-     (kairos/storage/wal::uint64-to-octets (kairos/storage/wal:tx-record-id record))
-     (kairos/storage/wal::uint64-to-octets (kairos/storage/wal::tx-record-timestamp record))
-     (kairos/storage/wal::uint32-to-octets count)
-     (apply #'kairos/storage/wal::concatenate-octets
-            (map 'list #'kairos/datom:encode-datom datoms)))))
 
 ;; ── Binary helpers ──
 

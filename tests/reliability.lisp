@@ -47,6 +47,7 @@
             (kairos:transact (list (task "first" "Alpha") (task 1 "Existing")))
           (is (equal '(("first" . 2)) ids))
           (is (= 1 (basis-tx-id view)))))
+      (signals error (kairos:with-db (path) (kairos:db)))
       (kairos:with-db (path :schema schema)
         (is (= 1 (kairos:db-basis)))
         (is (equal "Existing" (getf (kairos:entity 1) :task/name)))
@@ -82,6 +83,49 @@
                       (is (= 3 (db-basis tx)))
                       (is (equal '(11) (fulltext-search (transactor-db tx) "gamma"))))
                  (wal-close (transactor-wal tx))))
+          (uiop:delete-file-if-exists checkpoint))))))
+
+(test interrupted-checkpoint-preserves-last-good-file
+  (uiop:with-temporary-file (:pathname path :type "ckpt")
+    (let ((tx (make-transactor :schema (project-schema))))
+      (transact tx (list (task 1 "First")))
+      (kairos/checkpoint:create-checkpoint tx :path path)
+      (signals error
+        (kairos/checkpoint::with-durable-replacement (out path)
+          (write-byte 0 out)
+          (error "Interrupted during checkpoint write")))
+      (let ((saved (kairos/checkpoint:load-checkpoint path)))
+        (is (= 1 (kairos/checkpoint:checkpoint-tx-id saved)))
+        (is (equal "First" (datom-v (aref (kairos/checkpoint:checkpoint-datoms saved) 0))))))))
+
+(test rotation-and-writes-recover-together
+  (uiop:with-temporary-file (:pathname path :type "log")
+    (uiop:with-temporary-file (:pathname copy :type "snapshot")
+      (let* ((checkpoint (kairos/checkpoint:checkpoint-path path))
+             (high (1+ most-positive-fixnum))
+             (tx (make-transactor :schema (project-schema) :wal (make-wal path))))
+        (assert (not (probe-file checkpoint)))
+        (unwind-protect
+             (progn
+               (transact tx (list (task high "Large")))
+               (kairos/checkpoint:checkpoint-and-truncate tx :path copy)
+               (wal-close (transactor-wal tx))
+               (setf tx (kairos/checkpoint:make-transactor-with-checkpoint path))
+               (is (equal (list high) (fulltext-search (transactor-db tx) "large")))
+               (let ((writer (bt:make-thread
+                              (lambda ()
+                                (loop for id from 1 to 40 do
+                                  (transact tx (list (task id "Saved"))))))))
+                 (unwind-protect
+                      (loop repeat 4 do (kairos/checkpoint:checkpoint-and-truncate tx))
+                   (bt:join-thread writer)))
+               (wal-close (transactor-wal tx))
+               (setf tx (kairos/checkpoint:make-transactor-with-checkpoint path))
+               (is (= 41 (db-basis tx)))
+               (is (= 40 (length (fulltext-search (transactor-db tx) "saved"))))
+               (is (equal (list (cons "next" (1+ high)))
+                          (nth-value 1 (transact tx (list (task "next" "Later")))))))
+          (wal-close (transactor-wal tx))
           (uiop:delete-file-if-exists checkpoint))))))
 
 (test historical-search-and-statistics

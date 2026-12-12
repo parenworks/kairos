@@ -32,6 +32,13 @@ reopen unless it is available from a checkpoint. Returns the peer."
                  (make-transactor :schema schema)
                  (progn
                    (ensure-directories-exist path)
+                   ;; The WAL contains requests, not schema declarations.
+                   ;; Without cardinalities replay could resurrect superseded values.
+                   (when (and (not schema) (probe-file path)
+                              (not (kairos/checkpoint:checkpoint-exists-p path))
+                              (with-open-file (in path :element-type '(unsigned-byte 8))
+                                (plusp (file-length in))))
+                     (error "Supply :SCHEMA to reopen a WAL without a checkpoint."))
                    (kairos/checkpoint:make-transactor-with-checkpoint
                     path :schema schema))))
          (peer (make-peer :transactor tx :schema (transactor-schema tx)

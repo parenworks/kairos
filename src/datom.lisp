@@ -200,7 +200,7 @@ Returns the new offset."
 Returns (VALUES value new-offset)."
   (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
            (type fixnum offset)
-           (optimize (speed 3) (safety 0)))
+           (optimize (speed 3) (safety 2)))
   (values (logior (ash (aref buffer (+ offset 0)) 56)
                   (ash (aref buffer (+ offset 1)) 48)
                   (ash (aref buffer (+ offset 2)) 40)
@@ -216,7 +216,7 @@ Returns (VALUES value new-offset)."
 Returns (VALUES value new-offset)."
   (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
            (type fixnum offset)
-           (optimize (speed 3) (safety 0)))
+           (optimize (speed 3) (safety 2)))
   (values (logior (ash (aref buffer (+ offset 0)) 24)
                   (ash (aref buffer (+ offset 1)) 16)
                   (ash (aref buffer (+ offset 2))  8)
@@ -228,7 +228,7 @@ Returns (VALUES value new-offset)."
 Returns (VALUES value new-offset)."
   (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
            (type fixnum offset)
-           (optimize (speed 3) (safety 0)))
+           (optimize (speed 3) (safety 2)))
   (values (aref buffer offset) (+ offset 1)))
 
 (defun read-bytes (buffer offset length)
@@ -236,7 +236,7 @@ Returns (VALUES value new-offset)."
 Returns (VALUES sub-vector new-offset)."
   (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
            (type fixnum offset length)
-           (optimize (speed 3) (safety 0)))
+           (optimize (speed 3) (safety 2)))
   (values (subseq buffer offset (+ offset length))
           (+ offset length)))
 

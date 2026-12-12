@@ -210,11 +210,10 @@
   "Renewing a lease extends its expiry."
   (let ((tx (make-test-transactor)))
     (kairos/transactor:acquire-lease tx :timeout 30)
-    (let ((remaining-before (kairos/transactor:lease-remaining tx)))
+    (let ((expiry-before (getf (transactor-lease tx) :expiry)))
       (sleep 0.1)
       (is-true (kairos/transactor:renew-lease tx))
-      (let ((remaining-after (kairos/transactor:lease-remaining tx)))
-        (is (>= remaining-after remaining-before))))))
+      (is (> (getf (transactor-lease tx) :expiry) expiry-before)))))
 
 (test lease-renewal-fails-when-not-holder
   "Renewing a lease fails when the transactor doesn't hold it."

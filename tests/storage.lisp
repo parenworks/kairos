@@ -205,10 +205,12 @@
            (wal-append wal (list (kairos/datom:make-datom 1 :a "x")))
            (wal-append wal (list (kairos/datom:make-datom 2 :a "y")))
            (wal-close wal)
-           (let ((records (wal-read (make-wal path))))
+           (let* ((wal (make-wal path))
+                  (records (wal-read wal)))
              (is (= 2 (length records)))
              (is (= 1 (tx-record-id (first records))))
-             (is (= 2 (tx-record-id (second records))))))
+             (is (= 2 (tx-record-id (second records))))
+             (wal-close wal)))
       (delete-file-if-exists path))))
 
 (test wal-assigns-incrementing-ids
@@ -273,10 +275,14 @@ the data payload is incomplete."
              (write-byte 0 s) (write-byte 0 s) (write-byte 0 s) (write-byte 100 s)
              (write-byte 1 s) (write-byte 2 s) (write-byte 3 s))
            ;; Reading should return the two valid records and stop at the partial one
-           (let ((records (wal-read (make-wal path))))
+           (let* ((wal (make-wal path))
+                  (records (wal-read wal)))
              (is (= 2 (length records)))
              (is (= 1 (tx-record-id (first records))))
-             (is (= 2 (tx-record-id (second records))))))
+             (is (= 2 (tx-record-id (second records))))
+             ;; Appending beyond a torn record would make all future writes unreachable.
+             (signals error (wal-append wal (list (make-datom 3 :a "lost"))))
+             (wal-close wal)))
       (delete-file-if-exists path))))
 
 (test wal-empty-read
@@ -470,6 +476,18 @@ the data payload is incomplete."
              (is (= (tx-record-id (second records)) 2))))
       (wal-close wal)
       (delete-file path))))
+
+(test wal-rejects-wrong-key-and-malformed-frames
+  (uiop:with-temporary-file (:pathname path)
+    (flet ((key () (kairos/crypto:derive-keys (kairos/crypto:generate-master-secret))))
+      (let ((wal (make-wal path :encryption-key (key))))
+        (unwind-protect (wal-append wal (list (make-test-datom)))
+          (wal-close wal)))
+      (signals kairos/crypto:decryption-failed (make-wal path :encryption-key (key)))))
+  (uiop:with-temporary-file (:pathname path :stream out :element-type '(unsigned-byte 8))
+    (write-sequence #(0 0 0 1 0) out)
+    :close-stream
+    (signals error (make-wal path))))
 
 (test encrypted-wal-stores-ciphertext
   "Encrypted WAL: the file on disk contains ciphertext, not plaintext."

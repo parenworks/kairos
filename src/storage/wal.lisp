@@ -10,6 +10,8 @@
              :documentation "Filesystem path of the WAL file.")
    (stream   :accessor wal-stream
              :documentation "File stream for appending records.")
+   (incomplete :accessor wal-incomplete-p :initform nil
+               :documentation "A partial final frame makes this log read-only.")
    (position :accessor wal-position :initform 0
              :documentation "Byte offset of the next record to write.")
    (next-id  :accessor wal-next-id :initform 1
@@ -25,8 +27,8 @@ backwards compatibility and testing)."))
    "Write-ahead log for transaction durability.
 
 The WAL is the durability primitive of the transactor.  Every
-transaction is appended to the WAL and fsync'd before being applied
-to indexes, so that a crash at any point leaves a recoverable log of
+transaction is appended to the WAL and fsync'd before being published
+to readers, so that a crash at any point leaves a recoverable log of
 all committed transactions.
 
 On startup, the transactor reads the WAL from the beginning, replays
@@ -50,6 +52,12 @@ milliseconds at which the transaction was committed."
   (datoms (vector) :type vector)
   (timestamp 0 :type (unsigned-byte 64)))
 
+(defun sync-parent-directory (path)
+  "Persist creation or replacement of PATH, not just its file contents."
+  (let ((fd (sb-posix:open (namestring (uiop:pathname-directory-pathname (truename path)))
+                           (logior sb-posix:o-directory sb-posix:o-rdonly) 0)))
+    (unwind-protect (sb-posix:fsync fd) (sb-posix:close fd))))
+
 (defun make-wal (path &key encryption-key)
   "Create or open a WAL at PATH.
 If the file exists, existing records are read to determine the next
@@ -63,7 +71,8 @@ decrypted and WAL-READ will signal DECRYPTION-FAILED."
     (if (probe-file path)
         (progn
           ;; Read existing records to find the highest tx-id
-          (let ((records (wal-read-raw wal)))
+          (multiple-value-bind (records incomplete) (wal-read-raw wal)
+            (setf (wal-incomplete-p wal) incomplete)
             (when records
               (setf (wal-next-id wal)
                     (1+ (tx-record-id (car (last records)))))))
@@ -78,8 +87,9 @@ decrypted and WAL-READ will signal DECRYPTION-FAILED."
           (setf (wal-stream wal)
                 (open path :direction :output
                       :element-type '(unsigned-byte 8)
-                      :if-exists :supersede
-                      :if-does-not-exist :create))))
+                      :if-exists :error
+                      :if-does-not-exist :create))
+          (sync-parent-directory path)))
     wal))
 
 (defun wal-append (wal datoms &key (sync-p t))
@@ -91,6 +101,9 @@ transaction. With SYNC-P NIL the bytes are written and flushed to the
 OS but not fsync'd; the caller becomes responsible for calling
 WAL-SYNC before treating the transaction as durable. Group commit
 uses this to make N concurrent transactions pay a single fsync."
+  (when (wal-incomplete-p wal)
+    (error "Incomplete last WAL record at ~A. Recover the valid prefix before appending."
+           (wal-path wal)))
   (let* ((id (wal-next-id wal))
          (timestamp (get-universal-time-ms))
          (record (make-tx-record :id id
@@ -114,7 +127,8 @@ uses this to make N concurrent transactions pay a single fsync."
 
 (defun wal-read (wal)
   "Read all TX-RECORDs from WAL, from the beginning.
-Returns a list of TX-RECORDs in commit order."
+Returns a list of complete TX-RECORDs in log order and a second value
+indicating an incomplete final frame. This is not a publication barrier."
   (wal-read-raw wal))
 
 (defun wal-read-from (wal position)
@@ -130,35 +144,26 @@ Used for peer catch-up and incremental recovery."
     (read-records-from-stream stream (wal-encryption-key wal))))
 
 (defun read-records-from-stream (stream &optional encryption-key)
-  "Read all TX-RECORDs from STREAM until EOF or corruption.
-On corruption (truncated record), stops and returns what was read.
-
-If ENCRYPTION-KEY is provided, each record's payload is decrypted
-before decoding.  A DECRYPTION-FAILED error (indicating tampering or
-a wrong key) stops reading and returns what was successfully read so
-far."
-  (let ((records '()))
-    (handler-case
-        (loop
-          (let ((len-bytes (make-array 4 :element-type '(unsigned-byte 8))))
-            (let ((read (read-sequence len-bytes stream)))
-              (when (< read 4) (return))
-              (let ((len (logior (ash (aref len-bytes 0) 24)
-                                 (ash (aref len-bytes 1) 16)
-                                 (ash (aref len-bytes 2)  8)
-                                 (ash (aref len-bytes 3)  0))))
-                (let ((data (make-array len :element-type '(unsigned-byte 8))))
-                  (let ((data-read (read-sequence data stream)))
-                    (when (< data-read len) (return))
-                    ;; Decrypt if key is present
-                    (let ((plaintext (if encryption-key
-                                         (kairos/crypto:decrypt data encryption-key)
-                                         data)))
-                      (push (decode-tx-record plaintext) records))))))))
-      (end-of-file () nil)
-      (kairos/crypto:decryption-failed () nil)
-      (error () nil))
-    (nreverse records)))
+  "Return the complete prefix and a second value indicating a torn tail.
+Do not mistake decoding, decryption or I/O errors for clean end of file."
+  (let ((records nil)
+        (end (file-length stream))
+        (header (make-array 4 :element-type '(unsigned-byte 8))))
+    (loop while (< (file-position stream) end)
+          do (when (< (read-sequence header stream) 4)
+               (return (values (nreverse records) t)))
+             (let ((len (read-uint32 header 0)))
+               (when (> len (- end (file-position stream)))
+                 (return (values (nreverse records) t)))
+               (let ((data (make-array len :element-type '(unsigned-byte 8))))
+                 (unless (= len (read-sequence data stream))
+                   (error "WAL changed during recovery."))
+                 (let ((record (decode-tx-record
+                                (if encryption-key (kairos/crypto:decrypt data encryption-key) data))))
+                   (when (and records (/= (tx-record-id record) (1+ (tx-record-id (first records)))))
+                     (error "Nonconsecutive WAL transaction ~D." (tx-record-id record)))
+                   (push record records))))
+          finally (return (values (nreverse records) nil)))))
 
 (defgeneric wal-sync (wal)
   (:documentation "Force pending WAL writes to disk (fsync)."))
@@ -203,12 +208,15 @@ Format:
       (setf timestamp v offset new-offset))
     (multiple-value-bind (count new-offset) (read-uint32 octets offset)
       (setf offset new-offset)
+      (when (> count (floor (- (length octets) offset) 22))
+        (error "Invalid WAL datom count."))
       (let ((datoms (make-array count :fill-pointer 0 :adjustable t)))
         (dotimes (i count)
           (multiple-value-bind (datom new-offset)
               (kairos/datom:decode-datom octets offset)
             (setf offset new-offset)
             (vector-push-extend datom datoms)))
+        (unless (= offset (length octets)) (error "Trailing bytes in WAL record ~D." id))
         (make-tx-record :id id :timestamp timestamp :datoms datoms)))))
 
 ;; ── Binary helpers ──
