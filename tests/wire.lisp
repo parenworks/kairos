@@ -267,10 +267,11 @@ final state reflects every transaction."
           (box (cons nil nil)))  ; car: errors, cdr: query row counts
       (let ((threads
               (loop for i below clients
-                    collect (bt:make-thread
-                             (lambda ()
-                               (%wire-client-run 14260 i per-client
-                                                  lock box))))))
+                    collect (let ((client-id i))
+                              (bt:make-thread
+                               (lambda ()
+                                 (%wire-client-run 14260 client-id per-client
+                                                   lock box)))))))
         (mapc #'bt:join-thread threads))
       (is (null (car box)) "~A" (car box))
       ;; Every client saw at least its own entities in its final query
@@ -278,10 +279,27 @@ final state reflects every transaction."
       (is (= clients (length (cdr box))))
       (is-true (every #'plusp (cdr box))))))
 
-(test wire-server-shutdown-joins-threads
-  "STOP-SERVER unblocks the acceptor and every handler, joins them
-all, and returns with the socket released: the same port accepts a
-new server immediately after."
+(test wire-server-restart-isolates-old-handlers
+  "An idle handler from a previous run cannot resume on the same server."
+  (let ((server (make-wire-test-server :port 14264))
+        (old (make-wire-client :port 14264))
+        (new (make-wire-client :port 14264)))
+    (unwind-protect
+         (progn
+           (start-server server)
+           (client-connect old)
+           (is (eq :pong (client-ping old)))
+           (stop-server server)
+           (start-server server)
+           (client-connect new)
+           (signals error (client-ping old))
+           (is (eq :pong (client-ping new))))
+      (client-disconnect old)
+      (client-disconnect new)
+      (stop-server server))))
+
+(test wire-server-shutdown-releases-port
+  "The same port accepts a new server after a bounded shutdown."
   (let ((port 14261))
     ;; Start, connect, then stop mid-connection: stop must return
     ;; (not hang on a blocked handler) and the client sees the closed

@@ -172,11 +172,7 @@ expected."
 Each attribute/value pair is included."
   (unless *peer*
     (error "No peer connected; call CONNECT first."))
-  (let ((db (kairos/peer:peer-db *peer*)))
-    (let ((datoms (kairos/transactor:view-lookup-entity db eid)))
-      (loop for d in datoms
-            collect (kairos/datom:datom-a d)
-            collect (kairos/datom:datom-v d)))))
+  (view-pull (kairos/peer:peer-db *peer*) eid))
 
 (defun touch (entity-plist)
   "Ensure all attributes of ENTITY are loaded from the database.

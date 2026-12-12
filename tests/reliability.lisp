@@ -94,6 +94,14 @@
     (is (null (fulltext-search (transactor-db tx) "alpha")))
     (is (= 2 (getf (gethash :task/name (basis-stats (transactor-full-db tx))) :count)))))
 
+(test pull-cardinality-is-schema-driven
+  (let* ((tx (make-transactor :schema (project-schema)))
+         (one (transact tx (list (make-datom 1 :task/tag "alpha"))))
+         (two (transact tx (list (make-datom 1 :task/tag "beta")))))
+    (dolist (pattern '(:* (:task/tag)))
+      (is (equal '(:task/tag ("alpha")) (view-pull one 1 pattern)))
+      (is (equal '(:task/tag ("alpha" "beta")) (view-pull two 1 pattern))))))
+
 (test ordered-reentrant-listeners
   (dolist (group '(t nil))
     (let ((tx (make-transactor :schema (project-schema) :group-commit group))

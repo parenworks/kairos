@@ -86,21 +86,27 @@ attribute, slashes to underscores, card-many values joined."
                    (first lines)))
       ;; Columns are attribute-sorted: age, name, tags.
       (is (string= "1,30,Alice,admin" (second lines)))
-      ;; Card-many: one cell per entity, the latest value only.
-      (is-true (search "2,25,Bob," (third lines))))
+      (is (equal "2,25,Bob,ops; remote" (third lines))))
     (uiop:delete-file-if-exists path)))
+
+(test history-pivot-is-value-order-independent
+  (let ((tx (make-export-db)))
+    (transact tx (list (make-datom 2 :person/name "Amy")
+                       (make-datom 2 :person/tags "ops" 0 nil)))
+    (uiop:with-temporary-file (:pathname path :type "csv")
+      (export-entities-csv (db-history (transactor-db tx)) path)
+      (is (equal "2,25,Amy,remote" (third (read-csv-file path)))))))
 
 (test export-as-of-basis
   "THE differentiator: exporting a DB-AS-OF basis materializes the
 data as it stood at that transaction. Alice's rename in tx 3 is
 absent from an as-of tx 2 export."
-  (let* ((tx (make-export-db))
-         (db (transactor-db tx)))
+  (let ((tx (make-export-db)))
     ;; tx 3: rename Alice.
     (transact
      tx (list (make-datom 1 :person/name "Alice" 0 nil)
               (make-datom 1 :person/name "Alicia")))
-    (let* ((as-of (db-as-of db 2))
+    (let* ((as-of (db-as-of (transactor-db tx) 2))
            (path "/tmp/test-export-asof.csv"))
       (uiop:delete-file-if-exists path)
       (export-entities-csv as-of path)

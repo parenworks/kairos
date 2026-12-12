@@ -46,24 +46,38 @@ borrow makes a fresh one."
       (let ((b (borrow-connection pool)))
         (is (= 2 (second b)))))))
 
-(test pool-capacity-bounds-idle
-  "The idle set never exceeds capacity; surplus returns are dropped,
-  never queued and never signalled."
+(test pool-capacity-bounds-live-connections
+  "Fail fast at capacity without running the factory."
   (let* ((created 0)
          (pool (make-pool
                 :factory (lambda () (incf created))
                 :live-p (lambda (c) t)
                 :capacity 2)))
     (let ((a (borrow-connection pool))
-          (b (borrow-connection pool))
-          (c (borrow-connection pool)))
-      (declare (ignore c))
+          (b (borrow-connection pool)))
+      (signals pool-exhausted (borrow-connection pool))
+      (is (= 2 created))
       (return-connection pool a)
       (return-connection pool b)
       (is (= 2 (length (pool-idle pool))))
       (let ((d (borrow-connection pool)))
         (return-connection pool d)
         (is (<= (length (pool-idle pool)) 2))))))
+
+(test pool-releases-failed-reservations-and-closes
+  (let* ((attempts 0) (closed nil)
+         (pool (make-pool :capacity 2 :live-p #'identity
+                          :factory (lambda () (when (= 1 (incf attempts)) (error "failed"))
+                                     attempts)
+                          :close-fn (lambda (item) (push item closed)))))
+    (signals error (borrow-connection pool))
+    (let ((first (borrow-connection pool)) (second (borrow-connection pool)))
+      (return-connection pool first)
+      (close-pool pool)
+      (is (equal '(2) closed))
+      (return-connection pool second)
+      (is (equal '(3 2) closed))
+      (signals error (borrow-connection pool)))))
 
 (test with-pooled-returns-connection
   "WITH-POOLED returns the connection when the body ends normally or
@@ -138,6 +152,14 @@ their durations and forms; the log is bounded."
            client
            '(q :select (?name)
                :where ((?p :person/name ?name))))))
+
+(test result-cache-remembers-empty-answers
+  (let ((server (make-ops-server 14325)))
+    (setf (wire-server-result-cache server) (make-hash-table :test 'equal))
+    (dotimes (i 2)
+      (is (null (kairos/wire::dispatch-op
+                 server :query '(q :select (?name) :where ((42 :person/name ?name)))))))
+    (is (= 1 (getf (metrics-snapshot (wire-server-metrics server)) :cache-hit-count)))))
 
 (test result-cache-serves-repeats
   "An identical query on an unchanged basis is served from the

@@ -301,14 +301,16 @@ it returns empty."))
   (:use #:cl)
   (:export #:pool
            #:make-pool
+           #:pool-exhausted
+           #:close-pool
            #:borrow-connection
            #:return-connection
            #:with-pooled
            #:pool-idle)
   (:documentation
    "A bounded connection pool over a factory function: create on
-demand, reuse returned connections, drop dead ones. Callers beyond
-capacity get a fresh unpooled connection: fail fast, never queue."))
+demand, reuse returned connections, close dead ones. Callers beyond
+capacity receive POOL-EXHAUSTED instead of waiting."))
 
 (defpackage #:kairos/export
   (:use #:cl)

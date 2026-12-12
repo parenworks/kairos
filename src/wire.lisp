@@ -124,6 +124,7 @@ handler registers itself on start and removes itself on exit.")
      :documentation "The query result cache: an equal hash of
 (query-form . tx-id) to result rows, cleared whenever the basis
 tx-id moves. Enabled by :RESULT-CACHE-CAPACITY > 0 (default 256).")
+   (cache-basis :accessor wire-server-cache-basis :initform nil)
    (result-cache-capacity :initarg :result-cache-capacity
      :reader wire-server-result-cache-capacity :initform 256
      :documentation "The result cache entry bound; a full cache is
@@ -141,10 +142,8 @@ sync their basis.
 START-SERVER accepts connections on a dedicated thread and handles
 each connection on its own thread, so concurrent clients query in
 parallel (the immutable data model makes the read path lock-free).
-STOP-SERVER closes the listening socket and every live connection,
-unblocking the acceptor and the handlers, then joins every thread: it
-returns only when the server has fully stopped, and the same server
-can be started again.
+STOP-SERVER releases the listening port. Idle handlers exit on their
+next read, even if the same server has since restarted.
 
 When TLS is configured, connections are encrypted.  When an auth
 provider is configured, clients must authenticate before performing
@@ -177,8 +176,7 @@ When either is NIL, the corresponding security feature is disabled."
 
 Spawns an acceptor thread that accepts connections until the server
 stops, handling each connection on its own thread.  Returns the
-server.  Call STOP-SERVER to shut down; it joins every thread before
-returning, and the server can be started again afterwards."
+server. Call STOP-SERVER for a bounded drain before restarting."
   (when (wire-server-running-p server)
     (error "Server is already running."))
   (let ((socket (iolib:make-socket :connect :passive
@@ -189,18 +187,23 @@ returning, and the server can be started again afterwards."
                         :reuse-address t)
     (iolib:listen-on socket :backlog 16)
     (setf (wire-server-socket server) socket
-          (wire-server-running-p server) t
           (wire-server-connections server) nil
           (wire-server-handlers server) nil
+          (wire-server-cache-basis server) nil
           (wire-server-result-cache server)
           (when (plusp (wire-server-result-cache-capacity server))
             (make-hash-table :test 'equal))
+          (wire-server-running-p server) t
           (wire-server-acceptor server)
-          (bt:make-thread (lambda () (accept-loop server))
+          (bt:make-thread (lambda () (accept-loop server socket))
                           :name "kairos-wire-acceptor"))
     server))
 
-(defun handle-connection (server client)
+(defun serving-p (server listener)
+  "The listening socket object identifies a single run, even if its fd is reused."
+  (and (wire-server-running-p server) (eq listener (wire-server-socket server))))
+
+(defun handle-connection (server listener client)
   "Handle one accepted CLIENT connection on the current thread.
 Registers the connection and this thread, serves the client, and
 always deregisters and closes.  A connection accepted in the instant
@@ -211,10 +214,10 @@ the server stops exits here rather than serving."
       (push client (wire-server-connections server))
       (push thread (wire-server-handlers server)))
     (unwind-protect
-         (when (wire-server-running-p server)
+         (when (serving-p server listener)
            (handler-case
                (let ((stream (wrap-server-stream server client)))
-                 (handle-client server stream))
+                 (handle-client server stream listener))
              ;; A closed socket (stop-server) or any handler error:
              ;; the unwind-protect below still cleans up.
              (error () nil)))
@@ -225,18 +228,19 @@ the server stops exits here rather than serving."
         (setf (wire-server-handlers server)
               (delete thread (wire-server-handlers server) :test #'eq))))))
 
-(defun accept-loop (server)
+(defun accept-loop (server listener)
   "The acceptor: accept connections until the server stops, handling
 each on its own thread.  Exits when STOP-SERVER closes the listening
 socket."
-  (loop while (wire-server-running-p server)
+  (loop while (serving-p server listener)
         do (handler-case
-               (let ((client (iolib:accept-connection
-                              (wire-server-socket server))))
+               (let ((client (iolib:accept-connection listener)))
                  (when client
-                   (bt:make-thread
-                    (lambda () (handle-connection server client))
-                    :name "kairos-wire-connection")))
+                   (if (serving-p server listener)
+                       (bt:make-thread
+                        (lambda () (handle-connection server listener client))
+                        :name "kairos-wire-connection")
+                       (close client))))
              ;; The listening socket closed underneath us: stop-server.
              (error ()
                (return-from accept-loop nil)))))
@@ -290,12 +294,12 @@ thread; it does NOT spawn a connection thread (START-SERVER's
 acceptor does that).  Kept for single-connection and manual use.
 Returns NIL when the server socket has been closed."
   (handler-case
-      (when (wire-server-socket server)
-        (let ((client (iolib:accept-connection (wire-server-socket server))))
+      (let ((listener (wire-server-socket server)))
+        (let ((client (and listener (iolib:accept-connection listener))))
           (when client
             (unwind-protect
                  (let ((stream (wrap-server-stream server client)))
-                   (handle-client server stream))
+                   (handle-client server stream listener))
               (close client)))))
     (error () nil)))  ; socket closed or other error - exit gracefully
 
@@ -309,7 +313,7 @@ Returns a stream suitable for reading/writing messages."
                                        :key (getf tls-config :key-file))
         socket)))
 
-(defun handle-client (server stream)
+(defun handle-client (server stream listener)
   "Handle requests from a client STREAM until disconnection.
 Tracks per-connection authentication state.  When an auth provider is
 configured, only :ping and :auth are allowed before authentication."
@@ -324,7 +328,7 @@ configured, only :ping and :auth are allowed before authentication."
         ;; blocking reads hardcode an infinite wait), so handlers
         ;; notice the stop on their next request or on EOF and exit
         ;; by themselves; STOP-SERVER never touches their sockets.
-        (unless (wire-server-running-p server)
+        (unless (serving-p server listener)
           (return))
         (let* ((op (getf request :op))
                (data (getf request :data))
@@ -402,40 +406,30 @@ land in the slow-query log."
   (let* ((cache (wire-server-result-cache server))
          (metrics (wire-server-metrics server))
          (db (kairos/transactor:transactor-db tx))
-         (tx-id (kairos/transactor:basis-tx-id db)))
-    (or (and cache
-              (bt:with-lock-held ((wire-server-conn-lock server))
-                (let ((key (cons query-form tx-id)))
-                  ;; A moved basis clears the generation wholesale.
-                  (when (and (plusp (hash-table-count cache))
-                             (not (eq (gethash :cache-tx-id cache) tx-id)))
-                    (clrhash cache)
-                    (setf (gethash :cache-tx-id cache) tx-id))
-                  (let ((hit (gethash key cache)))
-                    (if hit
-                        (progn (kairos/metrics:record-cache-hit metrics)
-                               hit)
-                        (progn (kairos/metrics:record-cache-miss metrics)
-                               nil))))))
-        (let ((start (kairos/metrics:now-seconds))
-              (result (kairos/query/executor:execute-query
-                        query-form
-                        :db db
-                        :rules (wire-server-rules server)
-                        :schema schema)))
-          (kairos/metrics:record-query metrics
-                                        (- (kairos/metrics:now-seconds)
-                                           start)
-                                        query-form)
-          (when cache
-            (bt:with-lock-held ((wire-server-conn-lock server))
-              (setf (gethash :cache-tx-id cache) tx-id)
-              (when (>= (hash-table-count cache)
-                        (wire-server-result-cache-capacity server))
-                (clrhash cache)
-                (setf (gethash :cache-tx-id cache) tx-id))
-              (setf (gethash (cons query-form tx-id) cache) result)))
-          result))))
+         (key (cons query-form (kairos/transactor:basis-tx-id db))))
+    (when cache
+      (bt:with-lock-held ((wire-server-conn-lock server))
+        (when (and (eq db (kairos/transactor:transactor-db tx))
+                   (not (eq db (wire-server-cache-basis server))))
+          (clrhash cache)
+          (setf (wire-server-cache-basis server) db))
+        (multiple-value-bind (rows found) (gethash key cache)
+          (when found
+            (kairos/metrics:record-cache-hit metrics)
+            (return-from serve-query rows))
+          (kairos/metrics:record-cache-miss metrics))))
+    (let* ((start (kairos/metrics:now-seconds))
+           (result (kairos/query/executor:execute-query
+                    query-form :db db :rules (wire-server-rules server) :schema schema)))
+      (kairos/metrics:record-query metrics (- (kairos/metrics:now-seconds) start) query-form)
+      (when cache
+        (bt:with-lock-held ((wire-server-conn-lock server))
+          ;; A slow reader must not roll a newer generation back.
+          (when (eq db (wire-server-cache-basis server))
+            (when (>= (hash-table-count cache) (wire-server-result-cache-capacity server))
+              (clrhash cache))
+            (setf (gethash key cache) result))))
+      result)))
 
 (defun dispatch-op (server op data)
   "Dispatch operation OP with DATA on SERVER.  Returns the result."
@@ -445,11 +439,11 @@ land in the slow-query log."
       (:ping
        :pong)
       (:transact
-       (let ((datoms (mapcar #'kairos/datom:decode-datom data)))
+       (let* ((datoms (mapcar #'kairos/datom:decode-datom data))
+              (view (kairos/transactor:transact tx datoms)))
          (kairos/metrics:record-transact (wire-server-metrics server)
                                          (length datoms))
-         (kairos/transactor:transact tx datoms)
-         (kairos/transactor:db-basis tx)))
+         (kairos/transactor:basis-tx-id view)))
       (:query
        (serve-query server tx data schema))
       (:sync

@@ -472,22 +472,19 @@ Works on any view: an as-of pull returns the data as it stood then."
          (attr-value-one (e attr)
            ;; Card-one attributes pull the bare value; card-many and
            ;; unregistered attributes pull the list.
-           (let ((values (attr-values e attr)))
-             (if (and (rest values)
-                      (let ((attr-obj
-                             (kairos/schema:schema-attribute
-                              (basis-schema (basis-view-source view)) attr)))
-                        (or (null attr-obj)
-                            (not (eq (kairos/schema:attribute-cardinality attr-obj)
-                                     kairos/schema:+card-one+)))))
-                 values
-                 (first values)))))
+           (let ((values (attr-values e attr))
+                 (definition (kairos/schema:schema-attribute (basis-schema view) attr)))
+             (if (and definition
+                      (eq (kairos/schema:attribute-cardinality definition)
+                          kairos/schema:+card-one+))
+                 (first values)
+                 values))))
     (cond
       ((or (eq pattern :*) (equal pattern '(:*)))
-       (loop for d in (kairos/transactor:view-lookup-entity view e)
-             when (kairos/datom:datom-added-p d)
-               collect (kairos/datom:datom-a d)
-               and collect (kairos/datom:datom-v d)))
+       (let ((attrs (loop for d in (view-lookup-entity view e)
+                          when (kairos/datom:datom-added-p d)
+                            collect (kairos/datom:datom-a d))))
+         (view-pull view e (remove-duplicates attrs :from-end t))))
       (t
        (loop for spec in pattern
              append (cond

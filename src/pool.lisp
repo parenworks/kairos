@@ -14,12 +14,12 @@
    (live-p :initarg :live-p :reader pool-live-p
      :documentation "Predicate: is a connection still usable?")
    (capacity :initarg :capacity :reader pool-capacity
-     :documentation "The maximum number of simultaneously pooled
-connections. Callers borrowing beyond it get a fresh, unpooled
-connection (never a queue: a database client should fail fast, not
-wait behind a stranger's slow query).")
+     :documentation "Upper bound including idle, borrowed and opening connections.")
    (lock :reader pool-lock :initform (bt:make-lock "pool"))
-   (cond-var :reader pool-cond :initform (bt:make-condition-variable))
+   (close-fn :initarg :close-fn :reader pool-close-fn)
+   (closed :accessor pool-closed-p :initform nil)
+   (reserved :accessor pool-reserved :initform 0)
+   (borrowed :accessor pool-borrowed :initform nil)
    (idle :accessor pool-idle :initform nil
      :documentation "Returned connections, most recently returned
 first."))
@@ -29,31 +29,72 @@ borrows one (reusing an idle live connection when possible) and
 returns it on exit; dead connections are dropped rather than
 returned."))
 
-(defun make-pool (&key factory live-p (capacity 4))
+(define-condition pool-exhausted (error) ()
+  (:report "Connection pool is at capacity."))
+
+(defun close-resource (connection)
+  (typecase connection
+    (kairos/wire:wire-client (kairos/wire:client-disconnect connection))
+    (stream (close connection))))
+
+(defun make-pool (&key factory live-p (capacity 4) (close-fn #'close-resource))
   "Create a POOL: FACTORY makes connections, LIVE-P tests them,
-CAPACITY bounds the idle set."
+CAPACITY bounds live connections, CLOSE-FN disposes discarded resources."
+  (check-type capacity (integer 1 *))
   (make-instance 'pool :factory factory :live-p live-p
-                       :capacity capacity))
+                       :capacity capacity :close-fn close-fn))
+
+(defun discard-resource (pool connection)
+  (ignore-errors (funcall (pool-close-fn pool) connection)))
+
+(defun close-pool (pool)
+  "Close idle resources now and borrowed resources when they return."
+  (let ((idle (bt:with-lock-held ((pool-lock pool))
+                (setf (pool-closed-p pool) t)
+                (prog1 (pool-idle pool) (setf (pool-idle pool) nil)))))
+    (dolist (connection idle) (discard-resource pool connection))))
 
 (defun borrow-connection (pool)
-  "Take one connection from POOL: the newest idle live connection, a
-fresh one when none is idle, and a fresh unpooled one when the pool
-is at capacity (fail fast, never queue)."
-  (bt:with-lock-held ((pool-lock pool))
-    (loop for conn = (pop (pool-idle pool))
-          ;; Drop dead connections as they surface.
-          when (null conn)
-            return (funcall (pool-factory pool))
-          when (funcall (pool-live-p pool) conn)
-            return conn)))
+  "Borrow a live connection or signal POOL-EXHAUSTED without waiting."
+  (let ((connection
+          (bt:with-lock-held ((pool-lock pool))
+            (when (pool-closed-p pool) (error "Pool is closed."))
+            (when (>= (pool-reserved pool) (pool-capacity pool))
+              (error 'pool-exhausted))
+            (incf (pool-reserved pool))
+            (pop (pool-idle pool))))
+        (delivered nil))
+    ;; No factory, health check or close callback runs under the pool lock.
+    (unwind-protect
+         (progn
+           (when (and connection (not (funcall (pool-live-p pool) connection)))
+             (discard-resource pool connection)
+             (setf connection nil))
+           (unless connection
+             (setf connection (or (funcall (pool-factory pool))
+                                  (error "Connection factory returned NIL."))))
+           (bt:with-lock-held ((pool-lock pool))
+             (when (pool-closed-p pool) (error "Pool closed while borrowing."))
+             (push connection (pool-borrowed pool))
+             (setf delivered t))
+           connection)
+      (unless delivered
+        (when connection (discard-resource pool connection))
+        (bt:with-lock-held ((pool-lock pool)) (decf (pool-reserved pool)))))))
 
 (defun return-connection (pool connection)
-  "Return CONNECTION to POOL. Dropped silently when dead, or when the
-pool is at capacity: nothing about a return may block or signal."
-  (bt:with-lock-held ((pool-lock pool))
-    (when (and (funcall (pool-live-p pool) connection)
-               (< (length (pool-idle pool)) (pool-capacity pool)))
-      (push connection (pool-idle pool))))
+  "Return a borrowed connection, closing it when dead or the pool is closed."
+  (let ((live (ignore-errors (funcall (pool-live-p pool) connection))))
+    (bt:with-lock-held ((pool-lock pool))
+      (unless (member connection (pool-borrowed pool) :test #'eq)
+        (error "Connection is not borrowed from this pool."))
+      (setf (pool-borrowed pool) (delete connection (pool-borrowed pool) :test #'eq :count 1))
+      (when (and live (not (pool-closed-p pool)))
+        (decf (pool-reserved pool))
+        (push connection (pool-idle pool))
+        (return-from return-connection connection)))
+    (discard-resource pool connection)
+    (bt:with-lock-held ((pool-lock pool)) (decf (pool-reserved pool))))
   connection)
 
 (defmacro with-pooled ((var pool) &body body)

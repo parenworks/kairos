@@ -60,10 +60,17 @@ internal quotes doubled). NIL renders as an empty field."
         (kairos/datom:datom-tx datom)
         (if (kairos/datom:datom-added-p datom) "true" "false")))
 
-(defun visible-datoms (db)
+(defun visible-datoms (db &key active-only)
   "Every datom visible in DB (a basis or basis-view), in EAVT order:
 the view layer does the time-travel filtering."
-  (kairos/transactor:view-scan-datoms db))
+  (kairos/transactor:view-scan-datoms
+   (cond ((typep db 'kairos/transactor:basis) (kairos/transactor:make-basis-view db))
+         ((and active-only (kairos/transactor:basis-view-history-p db))
+          (kairos/transactor:make-basis-view
+           (kairos/transactor:basis-view-source db)
+           :tx-min (kairos/transactor:basis-view-tx-min db)
+           :tx-max (kairos/transactor:basis-view-tx-max db)))
+         (t db))))
 
 (defun attribute-order (datoms)
   "The sorted, distinct attribute names of DATOMS."
@@ -77,29 +84,13 @@ slashes replaced by underscores (BI tools and SQL identifiers prefer
 it; the datoms table keeps the full names)."
   (string-downcase (substitute #\_ #\/ (symbol-name attribute))))
 
-(defun latest-values-by-entity (datoms)
-  "An eq hash of entity to ((attribute . value) ...) with the LATEST
-assertion per (entity, attribute) in DATOMS. Retractions remove the
-cell: a retracted attribute is absent from the wide table."
-  (let ((table (make-hash-table))
-        (latest (make-hash-table :test 'equal)))
-    ;; Keyed (e . a): keep the highest-tx assertion; a retraction at
-    ;; or after it deletes the entry.
-    (dolist (d datoms)
-      (let* ((key (cons (kairos/datom:datom-e d) (kairos/datom:datom-a d)))
-             (prev (gethash key latest)))
-        (cond ((kairos/datom:datom-added-p d)
-               (when (or (null prev)
-                         (>= (kairos/datom:datom-tx d) (cdr prev)))
-                 (setf (gethash key latest)
-                       (cons (kairos/datom:datom-v d)
-                             (kairos/datom:datom-tx d)))))
-              (t (remhash key latest)))))
-    (maphash (lambda (key entry)
-               (push (cons (cdr key) (car entry))
-                     (gethash (car key) table)))
-             latest)
-    table))
+(defun pivot-cell (values)
+  "Join active values in EAVT order before escaping the entire CSV cell."
+  (csv-field
+   (if (rest values)
+       (format nil "~{~A~^; ~}"
+               (mapcar (lambda (v) (if (stringp v) v (csv-field v))) (reverse values)))
+       (first values))))
 
 (defun export-datoms-csv (db path)
   "Write the datoms table (entity, attribute, value, tx, added) for
@@ -118,16 +109,16 @@ retractions. Returns PATH."
 (defun export-entities-csv (db path)
   "Write the wide entities table for DB to PATH as CSV: one row per
 entity, one column per attribute (card-many values joined with
-\"; \"). The cell set is the LATEST assertion per (entity,
-attribute) among the datoms visible in DB: an as-of basis pivots the
-data as it stood then, and retractions leave the cell empty.
+\"; \"). A history view pivots the state at the end of its window;
+the datoms table separately records all historical changes.
 Returns PATH."
-  (let* ((datoms (visible-datoms db))
+  (let* ((datoms (visible-datoms db :active-only t))
          (columns (attribute-order datoms))
-         (values (latest-values-by-entity datoms))
-         (entities (sort (loop for e being each hash-key of values
-                               collect e)
-                         #'<)))
+         (cells (make-hash-table :test 'equal))
+         (entities (remove-duplicates (mapcar #'kairos/datom:datom-e datoms))))
+    (dolist (d datoms)
+      (push (kairos/datom:datom-v d)
+            (gethash (cons (kairos/datom:datom-e d) (kairos/datom:datom-a d)) cells)))
     (with-open-file (stream path :direction :output
                                    :if-exists :supersede
                                    :external-format :utf-8)
@@ -138,9 +129,7 @@ Returns PATH."
          stream
          (cons e
                (mapcar (lambda (attr)
-                         (let ((v (cdr (assoc attr (gethash e values)
-                                                :test #'eq))))
-                           (csv-field v)))
+                         (pivot-cell (gethash (cons e attr) cells)))
                        columns)))))
     path))
 
