@@ -37,7 +37,7 @@ BENCH_DATA = {
     "write":  [0.074, 0.051, 0.048],
 }
 
-# Round 1 profile hotspots (self %) — before optimizations
+# Round 1 profile hotspots (self %) - before optimizations
 R1_QUERY = [
     ("%MEMBER-TEST",          10.9, "executor"),
     ("KEY-LESS-P",             9.9, "btree"),
@@ -68,7 +68,7 @@ R1_WRITE = [
     ("STRING-LESSP*",          2.8, "btree"),
 ]
 
-# Round 2 profile hotspots (self %) — after all optimizations
+# Round 2 profile hotspots (self %) - after all optimizations
 R2_QUERY = [
     ("Inlined key-less-p",    19.5, "btree"),
     ("KEY-LESS-P-OR-EQUAL",    5.7, "btree"),

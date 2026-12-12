@@ -107,20 +107,20 @@ TEST STATUS
 FILES MODIFIED
 ═══════════════════════════════════════════════════════════════════════
 
-  src/storage/btree.lisp     — DEFSTRUCT, simple vectors, type decls,
+  src/storage/btree.lisp     - DEFSTRUCT, simple vectors, type decls,
                                 optimized KEY-LESS-P, range pruning,
                                 attribute ID fast path, key-equal-p rewrite
-  src/storage/segment.lisp   — type-rank mixed-type ordering in
+  src/storage/segment.lisp   - type-rank mixed-type ordering in
                                 compare-keys and datom-key-less-p
-  src/query/executor.lisp    — hash-table dedup, optimized BINDINGS-EQUAL
-  src/transactor.lisp        — bulk-insert in apply-transaction
-  src/index/eavt.lisp        — eavt-bulk-insert, attr-id-or-self in search
-  src/index/aevt.lisp        — aevt-bulk-insert, attr-id-or-self in search
-  src/index/avet.lisp        — avet-bulk-insert, attr-id-or-self in search
-  src/index/vaet.lisp        — vaet-bulk-insert, attr-id-or-self in search
-  src/datom.lisp             — attribute ID registry, attr-id-or-self,
+  src/query/executor.lisp    - hash-table dedup, optimized BINDINGS-EQUAL
+  src/transactor.lisp        - bulk-insert in apply-transaction
+  src/index/eavt.lisp        - eavt-bulk-insert, attr-id-or-self in search
+  src/index/aevt.lisp        - aevt-bulk-insert, attr-id-or-self in search
+  src/index/avet.lisp        - avet-bulk-insert, attr-id-or-self in search
+  src/index/vaet.lisp        - vaet-bulk-insert, attr-id-or-self in search
+  src/datom.lisp             - attribute ID registry, attr-id-or-self,
                                 key functions use fixnum IDs
-  src/schema.lisp            — register-attribute assigns attribute IDs
-  src/packages.lisp          — export bulk-insert and attribute ID functions
-  tests/datom.lisp           — updated key ordering tests for attribute IDs
-  tests/storage.lisp         — updated segment-search tests for attribute IDs
+  src/schema.lisp            - register-attribute assigns attribute IDs
+  src/packages.lisp          - export bulk-insert and attribute ID functions
+  tests/datom.lisp           - updated key ordering tests for attribute IDs
+  tests/storage.lisp         - updated segment-search tests for attribute IDs
