@@ -158,6 +158,19 @@ authentication, and authorization."))
         #:kairos/storage/wal)
   (:documentation "Unit tests for WAL checkpointing and truncation."))
 
+(defpackage #:kairos/tests/paging
+  (:use #:cl #:fiveam
+        #:kairos/paging
+        #:kairos/excision
+        #:kairos/transactor
+        #:kairos/datom
+        #:kairos/schema
+        #:kairos/query/executor)
+  (:shadowing-import-from #:kairos/transactor
+                          #:transact #:db #:db-as-of #:db-since
+                          #:db-history #:db-basis #:with-transaction)
+  (:documentation "Paged segments, excision, and backend tests."))
+
 (defpackage #:kairos/tests/ops
   (:use #:cl #:fiveam
         #:kairos/wire

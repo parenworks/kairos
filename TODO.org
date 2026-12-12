@@ -532,14 +532,27 @@ Datalog is the much later, ambitious variant.
 
 **Phase 11 P6 results: 871 checks, 0 fail.**
 
-** P7: scale-out
+** P7: scale-out [PARTIAL: paged segments + excision done]
 
-- [ ] Paged segments: basis as a tree of block ids, load on demand
-      through the LRU cache; multi-GB databases without holding
-      them in the heap (LMDB-shaped)
-- [ ] History retention / excision ("keep N days")
-- [ ] S3 block store backend
-- [ ] Sharding: one transactor per entity-id range or tenant
+- [X] Paged segments (KAIROS/PAGING): BASIS-EVICT serializes the four
+      index B-trees into the content-addressed block store and swaps
+      in LAZY-BTREE proxies; BTREE-ROOT's :AROUND materializes on
+      first access, transparently for lookup/range/insert. Bases
+      kept for time travel or peers can be evicted: a database
+      larger than the heap, paying only for the trees read. The
+      buffer-pool idea from Database Internals (Petrov) adapted:
+      the store is the pool, block ids are page numbers, immutable
+      trees need no writeback
+- [X] History excision (KAIROS/EXCISION): EXCISE-HISTORY-BEFORE
+      drops history below a threshold, re-stamping still-current
+      datoms at it; stats and fulltext re-fold over the survivors
+- [ ] S3 block backend: the generic BLOCK-STORE protocol already
+      accepts a new backend (GET/PUT/EXISTS/DELETE/LIST); an S3
+      implementation is HTTP plumbing over the existing interface
+- [ ] Sharding by entity-id range: deferred to the TUI application,
+      where real access patterns will shape the partitioning
+
+**Phase 11 P7 (first half) results: 888 checks, 0 fail.**
 
 ** North star: a gilt-style TUI project management application
 

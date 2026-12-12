@@ -107,6 +107,10 @@ DB-HISTORY creates a view with history-p=t."))
   "Return the tx-id of the view (the tx-max of its source)."
   (basis-tx-id (basis-view-source view)))
 
+(defmethod basis-view-source ((basis basis))
+  "A plain basis is its own source."
+  basis)
+
 (defmethod basis-tx-id ((view basis-view))
   "Return the tx-id of a BASIS-VIEW."
   (basis-view-tx-id view))

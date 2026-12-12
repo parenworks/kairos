@@ -40,6 +40,17 @@ engine.
   when WAL exceeds a configurable size threshold.
 - *Group commit* :: concurrent transaction submissions batch into a
   single WAL fsync.
+- *Paged segments* :: BASIS-EVICT serializes a basis's four index
+  B-trees into the content-addressed block store and replaces them
+  with lazy proxies that materialize on first access (the buffer-pool
+  idea from Database Internals adapted: the store is the pool, block
+  ids are page numbers, and immutable trees need no dirty-page
+  writeback). Databases larger than the heap: evict what you are not
+  reading, pay only for what you touch.
+- *History excision* :: EXCISE-HISTORY-BEFORE drops the transaction
+  history below a threshold while preserving the current state
+  (still-current datoms are re-stamped at the threshold); bounded
+  retention and regulatory deletion.
 - *API ergonomics* :: temporary entity ids (strings or keywords
   resolved at commit, with ref values resolving to the same
   allocation), transaction report listeners, the Pull API
@@ -311,7 +322,7 @@ the generated reference, so the gap is always visible.
 * Status
 
 Kairos is feature-complete through Phase 10 P4 (security hardening +
-WAL checkpointing) with 871 passing tests.  See =TODO.org= for the
+WAL checkpointing) with 888 passing tests.  See =TODO.org= for the
 full task list and progress.
 
 * Acknowledgments

@@ -65,6 +65,8 @@
      (:file "export"       :depends-on ("transactor" "datom"))
      (:file "metrics"      :depends-on ("packages"))
      (:file "pool"         :depends-on ("packages"))
+     (:file "paging"       :depends-on ("transactor" "storage" "datom"))
+     (:file "excision"     :depends-on ("transactor" "datom" "schema"))
      (:file "blob"         :depends-on ("storage" "transactor" "peer" "schema"))))))
 
 (asdf:defsystem #:kairos/tests
@@ -90,6 +92,7 @@
      (:file "migration" :depends-on ("packages"))
      (:file "export"    :depends-on ("packages"))
      (:file "ops"      :depends-on ("packages"))
+     (:file "paging"   :depends-on ("packages"))
      (:file "blob"      :depends-on ("packages"))
      (:file "crypto"    :depends-on ("packages"))
      (:file "checkpoint" :depends-on ("packages"))

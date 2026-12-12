@@ -275,6 +275,32 @@ snapshots. Cheap by design: lock-protected fixnum bumps plus a
 bounded ring of recent slow queries with durations, forms, and
 timestamps."))
 
+(defpackage #:kairos/paging
+  (:use #:cl)
+  (:export #:lazy-btree
+           #:make-lazy-btree
+           #:lazy-btree-block-id
+           #:serialize-btree
+           #:deserialize-btree
+           #:basis-evict
+           #:basis-loaded-p)
+  (:documentation
+   "Paged segments: demand-loaded index trees. BASIS-EVICT serializes
+a basis's four index B-trees into the content-addressed block store
+and replaces them with LAZY-BTREE proxies that materialize on first
+access; a database larger than the heap becomes possible, paying
+only for the trees actually read."))
+
+(defpackage #:kairos/excision
+  (:use #:cl)
+  (:export #:excise-history-before
+           #:current-state-datoms)
+  (:documentation
+   "History retention: EXCISE-HISTORY-BEFORE drops the transaction
+history below a threshold, re-stamping still-current datoms at the
+threshold so the current state is preserved while time travel below
+it returns empty."))
+
 (defpackage #:kairos/pool
   (:use #:cl)
   (:export #:pool
@@ -543,6 +569,11 @@ system to flush pending writes to disk."))
            #:btree-empty-p
            #:btree-node
            #:node-keys
+           #:btree-node-leaf-p
+           #:make-leaf-node
+           #:make-internal-node
+           #:btree-node-keys
+           #:btree-node-children
            #:node-children
            #:node-leaf-p
            #:persistent-btree
@@ -567,6 +598,7 @@ root for later as-of querying."))
 (defpackage #:kairos/index/eavt
   (:use #:cl)
   (:export #:eavt-index
+           #:eavt-tree
            #:make-eavt-index
            #:eavt-search
            #:eavt-range
@@ -585,6 +617,7 @@ given entity id.  EAVT-RANGE supports range scans over entity ids."))
 (defpackage #:kairos/index/aevt
   (:use #:cl)
   (:export #:aevt-index
+           #:aevt-tree
            #:make-aevt-index
            #:aevt-search
            #:aevt-range
@@ -604,6 +637,7 @@ form (?e :attribute ?v)."))
 (defpackage #:kairos/index/avet
   (:use #:cl)
   (:export #:avet-index
+           #:avet-tree
            #:make-avet-index
            #:avet-search
            #:avet-range
@@ -623,6 +657,7 @@ given attribute equals a specific value."))
 (defpackage #:kairos/index/vaet
   (:use #:cl)
   (:export #:vaet-index
+           #:vaet-tree
            #:make-vaet-index
            #:vaet-search
            #:vaet-range
@@ -677,6 +712,9 @@ enabling reverse navigation without scanning the EAVT index."))
            #:basis-indexes
            #:basis-schema
            #:basis-stats
+           #:basis-fulltext
+           #:fold-into-stats
+           #:fold-into-fulltext
            #:basis-index
            #:basis-empty-p
            #:basis-view
