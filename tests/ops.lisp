@@ -12,6 +12,19 @@
 
 (in-suite :kairos/ops)
 
+(test read-only-operations-snapshot
+  (uiop:with-temporary-file (:pathname path :type "html")
+    (delete-file path)
+    (let* ((tx (make-transactor))
+           (server (make-wire-server tx :schema (transactor-schema tx))))
+      (record-query (wire-server-metrics server) 0.2 '(:sensitive "Private"))
+      (write-admin-report server path)
+      (let ((html (uiop:read-file-string path)))
+        (is (search "Basis 0" html))
+        (is (search "200.00 ms" html))
+        (is-false (search "Private" html)))
+      (signals file-error (write-admin-report server path)))))
+
 ;; ── Connection pool ──
 
 (test pool-reuses-live-connections

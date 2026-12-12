@@ -223,6 +223,7 @@ overhead for bulk operations like segment building and WAL replay."))
            #:accept-and-handle
            #:wire-server-running-p
            #:wire-server-metrics
+           #:write-admin-report
            #:wire-server-result-cache
            #:wire-server-result-cache-capacity
            #:wire-server-tls
