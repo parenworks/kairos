@@ -65,8 +65,8 @@
            (uiop:delete-file-if-exists wal-path)
            (uiop:delete-file-if-exists (kairos/checkpoint:checkpoint-path wal-path))
            (let ((tx (make-ckpt-test-transactor wal-path)))
-             (declare (ignore tx))
-             (is-false (kairos/checkpoint:checkpoint-exists-p wal-path))))
+             (is-false (kairos/checkpoint:checkpoint-exists-p wal-path))
+             (wal-close (kairos/transactor:transactor-wal tx))))
       (uiop:delete-file-if-exists wal-path)
       (uiop:delete-file-if-exists (kairos/checkpoint:checkpoint-path wal-path)))))
 

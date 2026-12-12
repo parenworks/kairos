@@ -148,6 +148,7 @@ the in-memory struct and a compact octet vector for storage."))
            #:schema
            #:make-schema
            #:schema-attributes
+           #:schema-fingerprint
            #:schema-attribute
            #:register-attribute
            #:unregister-attribute
@@ -534,6 +535,10 @@ segment IDs, leaving the originals intact for historical queries."))
            #:wal-read-from
            #:wal-sync
            #:wal-close
+           #:wal-incomplete-p
+           #:copy-wal-prefix
+           #:writer-busy
+           #:check-record-schema
            #:wal-position
            #:wal-path
            #:wal-encryption-key
@@ -545,8 +550,8 @@ segment IDs, leaving the originals intact for historical queries."))
    "Write-ahead log for transaction durability.
 
 The WAL is the durability primitive of the transactor.  Every
-transaction is appended to the WAL and fsync'd before being applied
-to indexes, so that a crash at any point leaves a recoverable log of
+transaction is appended to the WAL and fsync'd before being published
+to readers, so that a crash at any point leaves a recoverable log of
 all committed transactions.
 
 WAL-APPEND writes a TX-RECORD and returns its monotonically

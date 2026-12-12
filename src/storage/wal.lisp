@@ -8,7 +8,8 @@
 (defclass wal ()
   ((path     :initarg :path :reader wal-path
              :documentation "Filesystem path of the WAL file.")
-   (stream   :accessor wal-stream
+   (owner    :accessor wal-owner :initform nil)
+   (stream   :accessor wal-stream :initform nil
              :documentation "File stream for appending records.")
    (incomplete :accessor wal-incomplete-p :initform nil
                :documentation "A partial final frame makes this log read-only.")
@@ -36,10 +37,9 @@ each transaction into the indexes, and then begins appending new
 transactions at the end.
 
 When an encryption key is provided, records are encrypted at rest
-using AES-256-CTR + HMAC-SHA256 (authenticated encryption).  The
-on-disk format is unchanged: each record is still length-prefixed,
-but the record payload is the encrypted ciphertext instead of
-plaintext."))
+using AES-256-CTR + HMAC-SHA256 (authenticated encryption). New
+frames carry a checked length and a protected schema fingerprint.
+Legacy length-prefixed frames remain readable."))
 
 (defstruct (tx-record
   (:copier nil)
@@ -49,6 +49,7 @@ ID is a monotonically increasing transaction id.  DATOMS is a vector of
 datoms asserted or retracted in this transaction.  TIMESTAMP is Unix
 milliseconds at which the transaction was committed."
   (id 0 :type (unsigned-byte 64))
+  (schema-id nil)
   (datoms (vector) :type vector)
   (timestamp 0 :type (unsigned-byte 64)))
 
@@ -57,6 +58,34 @@ milliseconds at which the transaction was committed."
   (let ((fd (sb-posix:open (namestring (uiop:pathname-directory-pathname (truename path)))
                            (logior sb-posix:o-directory sb-posix:o-rdonly) 0)))
     (unwind-protect (sb-posix:fsync fd) (sb-posix:close fd))))
+
+(define-condition writer-busy (error)
+  ((path :initarg :path :reader busy-path))
+  (:report (lambda (c out) (format out "Writer lock unavailable for ~A." (busy-path c)))))
+
+(sb-alien:define-alien-routine ("flock" %flock) sb-alien:int
+  (fd sb-alien:int) (operation sb-alien:int))
+
+(defun acquire-writer (path)
+  "Hold a stable inode across WAL replacements. Never unlink the lock file."
+  (let* ((lock (make-pathname :defaults path :type "kairos-lock"))
+         (fd (sb-posix:open (namestring lock)
+                            (logior sb-posix:o-creat sb-posix:o-rdwr sb-posix:o-nofollow)
+                            #o600))
+         (owned nil))
+    (unwind-protect
+         (progn
+           (sb-posix:fcntl fd sb-posix:f-setfd 1) ; FD_CLOEXEC
+           ;; BSD flock LOCK_EX | LOCK_NB. Separate opens in one image conflict too.
+           (unless (zerop (%flock fd 6)) (error 'writer-busy :path path))
+           (setf owned t)
+           fd)
+      (unless owned (sb-posix:close fd)))))
+
+(defun reopen-stream (wal)
+  (let ((stream (open (wal-path wal) :direction :output :if-exists :append
+                      :if-does-not-exist :create :element-type '(unsigned-byte 8))))
+    (setf (wal-stream wal) stream (wal-position wal) (file-length stream))))
 
 (defun make-wal (path &key encryption-key)
   "Create or open a WAL at PATH.
@@ -67,32 +96,65 @@ If ENCRYPTION-KEY (a KAIROS/CRYPTO:ENCRYPTION-KEY) is provided,
 records are encrypted at rest.  The key must be the same one used
 when the WAL was originally created; otherwise records cannot be
 decrypted and WAL-READ will signal DECRYPTION-FAILED."
-  (let ((wal (make-instance 'wal :path path :encryption-key encryption-key)))
-    (if (probe-file path)
-        (progn
-          ;; Read existing records to find the highest tx-id
-          (multiple-value-bind (records incomplete) (wal-read-raw wal)
-            (setf (wal-incomplete-p wal) incomplete)
-            (when records
-              (setf (wal-next-id wal)
-                    (1+ (tx-record-id (car (last records)))))))
-          ;; Open for append
-          (setf (wal-stream wal)
-                (open path :direction :output
-                      :element-type '(unsigned-byte 8)
-                      :if-exists :append))
-          (setf (wal-position wal) (file-length (wal-stream wal))))
-        ;; Create new file
-        (progn
-          (setf (wal-stream wal)
-                (open path :direction :output
-                      :element-type '(unsigned-byte 8)
-                      :if-exists :error
-                      :if-does-not-exist :create))
-          (sync-parent-directory path)))
-    wal))
+  (let* ((path (or (probe-file path) (merge-pathnames path)))
+         (wal (make-instance 'wal :path path :encryption-key encryption-key))
+         (ready nil))
+    (when (member (pathname-type path) '("ckpt" "kairos-lock") :test #'equal)
+      (error "Reserved database extension: ~A" path))
+    (setf (wal-owner wal) (acquire-writer path))
+    (unwind-protect
+         (let ((existing (probe-file path)))
+           (when existing
+             (when (> (sb-posix:stat-nlink (sb-posix:stat (namestring path))) 1)
+               (error "WAL must not have multiple hard links."))
+             (multiple-value-bind (records incomplete) (wal-read-raw wal)
+               (setf (wal-incomplete-p wal) incomplete)
+               (when records
+                 (setf (wal-next-id wal) (1+ (tx-record-id (car (last records))))))))
+           (reopen-stream wal)
+           (unless existing (sync-parent-directory path))
+           (setf ready t)
+           wal)
+      (unless ready (wal-close wal)))))
 
-(defun wal-append (wal datoms &key (sync-p t))
+(defvar *durability-hook* nil "Test-only observation of persistence boundaries.")
+
+(defun boundary (point)
+  (when *durability-hook* (funcall *durability-hook* point)))
+
+(defconstant +frame-magic+ #x4b574c32)
+
+(defun protect-bytes (bytes key)
+  (if key (encrypt bytes key)
+      (concatenate-octets (ironclad:digest-sequence :sha256 bytes) bytes)))
+
+(defun verify-bytes (bytes key)
+  (if key (decrypt bytes key)
+      (let ((payload (subseq bytes 32)))
+        (unless (equalp (subseq bytes 0 32) (ironclad:digest-sequence :sha256 payload))
+          (error "Storage checksum mismatch."))
+        payload)))
+
+(defun write-frame (out record key)
+  (let* ((id (or (tx-record-schema-id record)
+                 (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)))
+         (data (protect-bytes (concatenate-octets id (encode-tx-record record)) key))
+         (size (length data)))
+    (check-type size (unsigned-byte 32))
+    (boundary :before-append)
+    (write-sequence (uint32-to-octets +frame-magic+) out)
+    (write-sequence (uint32-to-octets size) out)
+    (write-sequence (uint32-to-octets (logxor size #xffffffff)) out)
+    (when *durability-hook* (finish-output out) (boundary :frame-header))
+    (write-sequence data out)
+    (+ 12 size)))
+
+(defun check-record-schema (record fingerprint)
+  (when (and (tx-record-schema-id record)
+             (not (equalp fingerprint (tx-record-schema-id record))))
+    (error "Schema differs from WAL transaction ~D." (tx-record-id record))))
+
+(defun wal-append (wal datoms &key (sync-p t) schema-id)
   "Append a transaction (containing DATOMS) to WAL and return a
 TX-RECORD with the assigned transaction id.
 
@@ -108,21 +170,13 @@ uses this to make N concurrent transactions pay a single fsync."
          (timestamp (get-universal-time-ms))
          (record (make-tx-record :id id
                                  :datoms (coerce datoms 'vector)
-                                 :timestamp timestamp))
-         (encoded (encode-tx-record record))
-         ;; Encrypt if key is present
-         (payload (if (wal-encryption-key wal)
-                      (kairos/crypto:encrypt encoded (wal-encryption-key wal))
-                      encoded)))
-    ;; Write: [4 bytes: payload length] [N bytes: payload data]
-    (let ((stream (wal-stream wal)))
-      (write-sequence (uint32-to-octets (length payload)) stream)
-      (write-sequence payload stream)
-      (finish-output stream)
-      (when sync-p
-        (sb-posix:fsync (sb-sys:fd-stream-fd stream)))
-      (incf (wal-position wal) (+ 4 (length payload)))
-      (incf (wal-next-id wal)))
+                                 :schema-id schema-id :timestamp timestamp))
+         (stream (or (wal-stream wal) (error "WAL is closed."))))
+    (incf (wal-position wal) (write-frame stream record (wal-encryption-key wal)))
+    (finish-output stream)
+    (boundary :after-append)
+    (when sync-p (wal-sync wal))
+    (incf (wal-next-id wal))
     record))
 
 (defun wal-read (wal)
@@ -143,27 +197,64 @@ Used for peer catch-up and incremental recovery."
   (with-open-file (stream (wal-path wal) :element-type '(unsigned-byte 8))
     (read-records-from-stream stream (wal-encryption-key wal))))
 
+(defun read-frame (stream end key)
+  (let ((header (make-array 4 :element-type '(unsigned-byte 8))))
+    (flet ((word ()
+             (unless (= 4 (read-sequence header stream)) (return-from read-frame nil))
+             (read-uint32 header 0)))
+      (let* ((first (word))
+             (modern (= first +frame-magic+))
+             (size (if modern (word) first)))
+        (when (and modern (/= (word) (logxor size #xffffffff)))
+          (error "Invalid WAL frame length."))
+        (when (> size (- end (file-position stream))) (return-from read-frame nil))
+        (let ((bytes (make-array size :element-type '(unsigned-byte 8))))
+          (unless (= size (read-sequence bytes stream)) (error "WAL changed during recovery."))
+          (if modern
+              (let* ((body (verify-bytes bytes key))
+                     (id (subseq body 0 32))
+                     (record (decode-tx-record (subseq body 32))))
+                (unless (every #'zerop id) (setf (tx-record-schema-id record) id))
+                record)
+              (decode-tx-record (if key (decrypt bytes key) bytes))))))))
+
 (defun read-records-from-stream (stream &optional encryption-key)
   "Return the complete prefix and a second value indicating a torn tail.
 Do not mistake decoding, decryption or I/O errors for clean end of file."
-  (let ((records nil)
-        (end (file-length stream))
-        (header (make-array 4 :element-type '(unsigned-byte 8))))
-    (loop while (< (file-position stream) end)
-          do (when (< (read-sequence header stream) 4)
-               (return (values (nreverse records) t)))
-             (let ((len (read-uint32 header 0)))
-               (when (> len (- end (file-position stream)))
-                 (return (values (nreverse records) t)))
-               (let ((data (make-array len :element-type '(unsigned-byte 8))))
-                 (unless (= len (read-sequence data stream))
-                   (error "WAL changed during recovery."))
-                 (let ((record (decode-tx-record
-                                (if encryption-key (kairos/crypto:decrypt data encryption-key) data))))
-                   (when (and records (/= (tx-record-id record) (1+ (tx-record-id (first records)))))
-                     (error "Nonconsecutive WAL transaction ~D." (tx-record-id record)))
-                   (push record records))))
-          finally (return (values (nreverse records) nil)))))
+  (loop with end = (file-length stream)
+        with records = nil
+        for offset = (file-position stream)
+        while (< offset end)
+        do (let ((record (read-frame stream end encryption-key)))
+             (unless record (return (values (nreverse records) t offset)))
+             (when (and records (/= (tx-record-id record) (1+ (tx-record-id (first records)))))
+               (error "Nonconsecutive WAL transaction ~D." (tx-record-id record)))
+             (push record records))
+        finally (return (values (nreverse records) nil end))))
+
+(defun copy-wal-prefix (path destination &key encryption-key)
+  "Copy verified complete frames from a torn WAL to a NEW file.
+Never modify the original. Keep the corresponding checkpoint with the copy."
+  (let* ((source (truename path)) (fd (acquire-writer source)))
+    (unwind-protect
+         (with-open-file (in source :element-type '(unsigned-byte 8))
+           (multiple-value-bind (records incomplete offset)
+               (read-records-from-stream in encryption-key)
+             (unless incomplete (error "No torn WAL tail found."))
+             (file-position in 0)
+             (with-open-file (out destination :direction :output :if-exists :error
+                                              :element-type '(unsigned-byte 8))
+               (loop with buf = (make-array 65536 :element-type '(unsigned-byte 8))
+                     for left = offset then (- left n)
+                     for n = (min left (length buf))
+                     while (plusp left)
+                     do (unless (= (read-sequence buf in :end n) n) (error "Short WAL read."))
+                        (write-sequence buf out :end n))
+               (finish-output out)
+               (sb-posix:fsync (sb-sys:fd-stream-fd out)))
+             (sync-parent-directory destination)
+             (values (length records) offset)))
+      (sb-posix:close fd))))
 
 (defgeneric wal-sync (wal)
   (:documentation "Force pending WAL writes to disk (fsync)."))
@@ -171,13 +262,18 @@ Do not mistake decoding, decryption or I/O errors for clean end of file."
 (defmethod wal-sync ((wal wal))
   (let ((stream (wal-stream wal)))
     (finish-output stream)
-    (sb-posix:fsync (sb-sys:fd-stream-fd stream))))
+    (boundary :before-sync)
+    (sb-posix:fsync (sb-sys:fd-stream-fd stream))
+    (boundary :after-sync)))
 
 (defun wal-close (wal)
   "Close the WAL file.  Subsequent appends will signal an error."
-  (when (wal-stream wal)
-    (close (wal-stream wal))
-    (setf (wal-stream wal) nil)))
+  (unwind-protect
+       (when (wal-stream wal) (close (wal-stream wal)))
+    (setf (wal-stream wal) nil)
+    (when (wal-owner wal)
+      (sb-posix:close (wal-owner wal))
+      (setf (wal-owner wal) nil))))
 
 ;; ── TX record encoding ──
 

@@ -15,6 +15,51 @@
 (defun task (id name)
   (make-datom id :task/name name))
 
+(test writer-ownership-and-schema-identity
+  (uiop:with-temporary-file (:pathname path :type "log")
+    (let ((checkpoint (kairos/checkpoint:checkpoint-path path))
+          (wrong (kairos:defschema (:task/name :db.type/string :db.card/many))))
+      (assert (not (probe-file checkpoint)))
+      (unwind-protect
+           (progn
+             (kairos:with-db (path :schema (project-schema))
+               (kairos:transact (list (task 1 "Original")))
+               (signals writer-busy (make-wal path)))
+             (signals error (kairos:with-db (path :schema wrong) (kairos:db)))
+             (kairos:with-db (path :schema (project-schema))
+               (kairos/checkpoint:checkpoint-and-truncate kairos/api::*transactor*)
+               (signals writer-busy (make-wal path)))
+             (signals error (kairos:with-db (path :schema wrong) (kairos:db)))
+             (kairos:with-db (path)
+               (is (equal "Original" (getf (kairos:entity 1) :task/name)))))
+        (uiop:delete-file-if-exists checkpoint)))))
+
+(test damaged-wal-is-not-a-torn-tail
+  (uiop:with-temporary-file (:pathname path)
+    (let ((wal (make-wal path)))
+      (unwind-protect (wal-append wal (list (task 1 "Original"))) (wal-close wal)))
+    (with-open-file (out path :direction :io :if-exists :overwrite :element-type '(unsigned-byte 8))
+      (file-position out (- (file-length out) 10))
+      (write-byte 0 out))
+    (signals error (make-wal path))))
+
+(test repair-preserves-original
+  (uiop:with-temporary-file (:pathname path)
+    (uiop:with-temporary-file (:pathname copy)
+      (let ((wal (make-wal path)))
+        (unwind-protect (wal-append wal (list (task 1 "Saved"))) (wal-close wal)))
+      (with-open-file (out path :direction :output :if-exists :append :element-type '(unsigned-byte 8))
+        (write-byte 1 out))
+      (signals error (copy-wal-prefix path copy))
+      (delete-file copy)
+      (let ((original (kairos/backup::read-file-bytes path)))
+        (is (= 1 (copy-wal-prefix path copy)))
+        (is (equalp original (kairos/backup::read-file-bytes path))))
+      (let ((wal (make-wal copy)))
+        (unwind-protect
+             (is (= 2 (tx-record-id (wal-append wal (list (task 2 "Next"))))))
+          (wal-close wal))))))
+
 (defclass failing-wal (wal)
   ((observer :accessor observer)))
 

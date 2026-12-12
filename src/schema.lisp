@@ -58,6 +58,16 @@ UNREGISTER-ATTRIBUTE removes one."))
   "Return the ATTRIBUTE named NAME in SCHEMA, or NIL if not found."
   (gethash name (schema-attributes schema)))
 
+(defun schema-fingerprint (schema)
+  "Stable identity for WAL replay, independent of registration order and docs."
+  (let ((entries
+          (loop for a being the hash-values of (schema-attributes schema)
+                collect (list (attribute-name a) (attribute-type a)
+                              (attribute-cardinality a) (attribute-unique a)
+                              (attribute-indexed a) (attribute-history a)))))
+    (ironclad:digest-sequence
+     :sha256 (conspack:encode (sort entries #'string< :key #'first)))))
+
 (defun register-attribute (schema attribute)
   "Add or replace ATTRIBUTE in SCHEMA.
 If an attribute with the same name already exists it is replaced.

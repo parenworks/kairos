@@ -251,7 +251,8 @@
            (let ((pos (wal-position wal)))
              (wal-append wal (list (kairos/datom:make-datom 2 :a "y")))
              (wal-close wal)
-             (let ((records (wal-read-from (make-wal path) pos)))
+             (let* ((reader (make-wal path))
+                    (records (unwind-protect (wal-read-from reader pos) (wal-close reader))))
                (is (= 1 (length records)))
                (is (= 2 (tx-record-id (first records)))))))
       (delete-file-if-exists path))))
@@ -294,7 +295,8 @@ the data payload is incomplete."
            (with-open-file (s path :element-type '(unsigned-byte 8)
                                 :direction :output
                                 :if-exists :supersede))
-           (let ((records (wal-read (make-wal path))))
+           (let* ((reader (make-wal path))
+                  (records (unwind-protect (wal-read reader) (wal-close reader))))
              (is (null records))))
       (delete-file-if-exists path))))
 

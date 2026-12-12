@@ -338,8 +338,12 @@ fsync path."
   "Read the WAL and replay all transactions into the indexes."
   (let ((records (kairos/storage/wal:wal-read (transactor-wal transactor))))
     (when records
-      (let ((basis (transactor-full-db transactor)))
+      (let ((basis (transactor-full-db transactor))
+            (identity (kairos/schema:schema-fingerprint (transactor-schema transactor))))
         (dolist (record records)
+          (kairos/storage/wal:check-record-schema record identity)
+          (unless (= (kairos/storage/wal:tx-record-id record) (1+ (basis-tx-id basis)))
+            (error "WAL does not continue this basis. Use checkpoint recovery."))
           (reserve-entity-ids transactor (kairos/storage/wal:tx-record-datoms record))
           (setf basis (apply-transaction basis
                                          (kairos/storage/wal:tx-record-datoms record)
@@ -734,14 +738,16 @@ holds the condition to re-signal)."
 (defun persist-batch (tx staged)
   "After any write failure the WAL may contain an unknown prefix of STAGED.
 Do not allow later commits to build on a possibly divergent in-memory state."
-  (let ((wal (transactor-wal tx)))
+  (let* ((wal (transactor-wal tx))
+         (identity (and wal (kairos/schema:schema-fingerprint (transactor-schema tx)))))
     (when wal
       (setf (transactor-write-failure tx) t)
       (dolist (p staged)
         (unless (= (kairos/storage/wal::wal-next-id wal)
                    (basis-tx-id (pending-tx-result p)))
           (error "WAL transaction sequence disagrees with the current basis."))
-        (kairos/storage/wal:wal-append wal (pending-tx-resolved p) :sync-p nil))
+        (kairos/storage/wal:wal-append wal (pending-tx-resolved p) :sync-p nil
+                                     :schema-id identity))
       (kairos/storage/wal:wal-sync wal)
       (setf (transactor-write-failure tx) nil))))
 
@@ -759,6 +765,7 @@ Do not allow later commits to build on a possibly divergent in-memory state."
         (let ((head (pending-tx-result (first staged))))
           (setf staged (nreverse staged))
           (persist-batch tx staged)
+          (kairos/storage/wal::boundary :before-publish)
           (setf (transactor-full-db tx) basis
                 (slot-value tx 'db) head))
         (dolist (p staged)
