@@ -222,7 +222,29 @@ A lease is a plist: (:expiry <unix-time> :holder <id> :timeout <seconds>).")
                     :documentation "Unique identifier for this transactor instance,
 used to distinguish lease holders in multi-process deployments.")
    (lock     :reader transactor-lock :initform (bt:make-lock "transactor")
-             :documentation "Mutex serializing transactions (single-writer)."))
+             :documentation "Mutex serializing transactions (single-writer).")
+   (group-commit :initarg :group-commit :reader transactor-group-commit-p
+                 :initform t
+                 :documentation "When T (the default), concurrent TRANSACT
+submissions are group-committed: one leader thread appends every
+pending transaction to the WAL and fsyncs once for the whole batch, so
+N concurrent transactions pay one disk flush instead of N. Set NIL
+for the original one-transaction-one-fsync path (TRANSACT-DIRECT).")
+   (batch-lock :reader transactor-batch-lock
+               :initform (bt:make-lock "transactor-batch")
+               :documentation "Mutex guarding the group-commit submission
+queue and the leader flag. It is never held while the transactor lock
+is held, so the two locks cannot deadlock.")
+   (batch-cond :reader transactor-batch-cond
+               :initform (bt:make-condition-variable)
+               :documentation "Broadcast when pending transactions complete
+or the group-commit leader stands down.")
+   (pending   :accessor transactor-pending :initform nil
+              :documentation "Submitted transactions awaiting group commit,
+oldest first.")
+   (leader    :accessor transactor-leader :initform nil
+              :documentation "T while some thread is acting as the
+group-commit leader. Set and cleared under the batch lock."))
   (:documentation
    "The transactor: the only component that accepts writes.
 
@@ -240,12 +262,17 @@ a time.  ACQUIRE-LEASE and RELEASE-LEASE manage leadership; if the
 lease expires, another transactor can take over and recover from the
 WAL."))
 
-(defun make-transactor (&key wal schema)
+(defun make-transactor (&key wal schema (group-commit t))
   "Create a new TRANSACTOR with the given WAL and SCHEMA.
 On creation, the transactor reads the WAL and replays all committed
-transactions to rebuild the in-memory indexes."
+transactions to rebuild the in-memory indexes.
+
+GROUP-COMMIT (default T) batches concurrent submissions so the whole
+batch pays a single WAL fsync; NIL keeps the original per-transaction
+fsync path."
   (let ((tx (make-instance 'transactor :wal wal
-                                       :schema (or schema (kairos/schema:make-schema)))))
+                                       :schema (or schema (kairos/schema:make-schema))
+                                       :group-commit group-commit)))
     (setf (slot-value tx 'full-db) (make-basis :schema (transactor-schema tx)))
     (setf (slot-value tx 'db) (make-basis-view (transactor-full-db tx)))
     (when wal
@@ -338,18 +365,43 @@ unregistered attributes, TYPE-MISMATCH for type violations."
        datoms)
   t)
 
+(defstruct pending-tx
+  "A submitted transaction awaiting group commit.
+DONE flips when the transaction has committed (RESULT holds its
+published view) or failed (ERROR holds the condition to re-signal)."
+  datoms
+  (done nil)
+  (result nil)
+  (error nil))
+
 (defun transact (transactor datoms)
   "Apply DATOMS (a sequence of DATOMs) as a single atomic transaction.
 
 The transaction is:
-  1. Validated against the schema (type checking, cardinality).
-  2. Appended to the WAL and fsync'd for durability.
+  1. Validated against the schema (type checking, cardinality), in
+     the submitting thread, so schema conditions and their restarts
+     are interactive in the caller's dynamic context.
+  2. Appended to the WAL and made durable.
   3. Applied to all four indexes.
   4. Published as the new database basis.
 
-Returns the new database basis.  Signals TRANSACTION-CONFLICT (with a
-RETRY-TRANSACTION restart) if the transaction conflicts with another
-that committed first."
+With group commit enabled (the default), concurrent submissions
+batch: one leader thread appends every pending transaction to the
+WAL and performs a single fsync for the whole batch. Each submitter
+still waits for its own durability, its own transaction id, and the
+basis view of its own transaction, exactly as in the direct path;
+only the fsync is shared. A schema change racing inside a batch is
+caught by re-validation in the leader and delivered to the
+submitter as an ordinary error.
+
+Returns the basis view of the committed transaction."
+  (if (transactor-group-commit-p transactor)
+      (group-transact transactor datoms)
+      (transact-direct transactor datoms)))
+
+(defun transact-direct (transactor datoms)
+  "Apply DATOMS as one transaction, fsyncing the WAL per transaction.
+The original single-writer path; used when group commit is disabled."
   (bt:with-lock-held ((transactor-lock transactor))
     (let ((full-basis (transactor-full-db transactor)))
       ;; 1. Validate against schema
@@ -368,6 +420,121 @@ that committed first."
           (let ((view (make-basis-view new-full-basis)))
             (setf (slot-value transactor 'db) view)
             view))))))
+
+(defun group-transact (transactor datoms)
+  "Submit DATOMS to the group-commit machinery and wait for commit."
+  (let ((pending (make-pending-tx :datoms datoms)))
+    ;; 1. Validate in the caller's thread, with the caller's restarts.
+    (validate-datoms datoms
+                     (basis-schema (transactor-full-db transactor)))
+    ;; 2. Enqueue, oldest first.
+    (bt:with-lock-held ((transactor-batch-lock transactor))
+      (setf (transactor-pending transactor)
+            (append (transactor-pending transactor) (list pending))))
+    ;; 3. Become the leader if there is none.
+    (when (bt:with-lock-held ((transactor-batch-lock transactor))
+            (cond ((transactor-leader transactor) nil)
+                  (t (setf (transactor-leader transactor) t))))
+      (unwind-protect
+           (leader-loop transactor)
+        ;; Abnormal-exit cleanup: if leadership is still ours, stand
+        ;; down and fail everything not yet completed so no waiter
+        ;; hangs. Committed transactions are already done and durable.
+        (bt:with-lock-held ((transactor-batch-lock transactor))
+          (when (transactor-leader transactor)
+            (setf (transactor-leader transactor) nil)
+            (dolist (p (transactor-pending transactor))
+              (unless (pending-tx-done p)
+                (setf (pending-tx-error p)
+                      (make-condition 'error
+                                      :format-control "group commit leader exited")
+                      (pending-tx-done p) t)
+                (bt:condition-notify (transactor-batch-cond transactor))))
+            (setf (transactor-pending transactor) nil)))))
+    ;; 4. Wait for completion.
+    (bt:with-lock-held ((transactor-batch-lock transactor))
+      (loop until (pending-tx-done pending)
+            do (bt:condition-wait (transactor-batch-cond transactor)
+                                  (transactor-batch-lock transactor))))
+    ;; 5. Deliver the result, or re-signal the failure here.
+    (if (pending-tx-error pending)
+        (error (pending-tx-error pending))
+        (pending-tx-result pending))))
+
+(defun leader-loop (transactor)
+  "Commit pending transactions until the queue drains, then stand down.
+Entered by the submitter that took leadership; holds no locks. The
+stand-down check and every enqueue run under the batch lock, so a
+transaction enqueued during a commit is always picked up by the next
+loop iteration (or by its own submitter, after leadership is
+released): there is no lost-wakeup window."
+  (loop
+    (let ((batch (bt:with-lock-held ((transactor-batch-lock transactor))
+                  (prog1 (nreverse (transactor-pending transactor))
+                    (setf (transactor-pending transactor) nil)))))
+      (when batch
+        (commit-pending-batch transactor batch))
+      (bt:with-lock-held ((transactor-batch-lock transactor))
+        (when (null (transactor-pending transactor))
+          (setf (transactor-leader transactor) nil)
+          (return-from leader-loop))))))
+
+(defun notify-pending-done (transactor pending)
+  "Mark PENDING done and wake one waiter. Callers hold the batch lock
+and issue one notify per completed pending: bordeaux-threads has no
+condition broadcast, but back-to-back notifies under a lock move
+distinct waiters off the condition queue, so one notify per completed
+pending wakes every interested submitter."
+  (setf (pending-tx-done pending) t)
+  (bt:condition-notify (transactor-batch-cond transactor)))
+
+(defun commit-pending-batch (transactor batch)
+  "Commit BATCH (a list of PENDING-TX) as one group.
+Under the transactor lock, each transaction is re-validated against
+the basis at its commit position (a schema change earlier in the
+batch may have invalidated it), appended to the WAL WITHOUT syncing,
+and applied to the indexes in order. One WAL-SYNC then makes every
+record in the batch durable at once. Each pending is marked done
+with its own published view (or error) and the waiters are woken."
+  (handler-case
+      (bt:with-lock-held ((transactor-lock transactor))
+        (dolist (pending batch)
+          (handler-case
+              (let* ((full-basis (transactor-full-db transactor))
+                     (datoms (pending-tx-datoms pending)))
+                (validate-datoms datoms (basis-schema full-basis))
+                (let ((tx-id (if (transactor-wal transactor)
+                                 (kairos/storage/wal:tx-record-id
+                                  (kairos/storage/wal:wal-append
+                                   (transactor-wal transactor) datoms :sync-p nil))
+                                 (1+ (basis-tx-id full-basis)))))
+                  (let* ((new-full-basis (apply-transaction full-basis datoms tx-id))
+                         (view (make-basis-view new-full-basis)))
+                    ;; Publish: full-db AND the current view, exactly as
+                    ;; TRANSACT-DIRECT does, so peers syncing through
+                    ;; TRANSACTOR-DB see this transaction and not a
+                    ;; stale basis. Each submitter's own result is the
+                    ;; view of its own transaction.
+                    (setf (slot-value transactor 'full-db) new-full-basis)
+                    (setf (slot-value transactor 'db) view)
+                    (setf (pending-tx-result pending) view))))
+            (error (e)
+              (setf (pending-tx-error pending) e))))
+        ;; One fsync for the whole batch. Every waiter below returns
+        ;; only after its record is durable.
+        (when (transactor-wal transactor)
+          (kairos/storage/wal:wal-sync (transactor-wal transactor))))
+    ;; Catastrophic path (e.g. WAL write failure): fail every pending
+    ;; that has neither a result nor an error, so waiters wake.
+    (error (e)
+      (dolist (pending batch)
+        (unless (or (pending-tx-result pending) (pending-tx-error pending))
+          (setf (pending-tx-error pending) e)))))
+  ;; Mark done and wake the waiters (outside the transactor lock).
+  ;; One notify per completed pending, under the batch lock.
+  (bt:with-lock-held ((transactor-batch-lock transactor))
+    (dolist (pending batch)
+      (notify-pending-done transactor pending))))
 
 (defun current-time-ms ()
   "Return current time in milliseconds (for lease expiry calculations)."

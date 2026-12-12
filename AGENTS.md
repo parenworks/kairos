@@ -54,4 +54,7 @@ via the `github-parenworks` SSH alias. Owner: Glenn. AGPL-3.0.
   committed in a "Documentation update") was untracked AND history-
   rewritten away with git filter-branch. GitHub still has it until
   the rewritten history is force-pushed.
-- Next in sequence: Phase 11 P1, group commit (WAL batching).
+- Next in sequence: Phase 11 P2, multi-threaded read serving.
+- Group commit landed (P1): see TODO.org. 746 checks green. The
+  group path also fixed a latent stale-view bug (the transactor db
+  slot now republishes per transaction under both paths).

@@ -82,9 +82,15 @@ decrypted and WAL-READ will signal DECRYPTION-FAILED."
                       :if-does-not-exist :create))))
     wal))
 
-(defun wal-append (wal datoms)
-  "Append a transaction (containing DATOMS) to WAL, fsync, and return
-a TX-RECORD with the assigned transaction id."
+(defun wal-append (wal datoms &key (sync-p t))
+  "Append a transaction (containing DATOMS) to WAL and return a
+TX-RECORD with the assigned transaction id.
+
+By default the record is fsync'd before returning: durability per
+transaction. With SYNC-P NIL the bytes are written and flushed to the
+OS but not fsync'd; the caller becomes responsible for calling
+WAL-SYNC before treating the transaction as durable. Group commit
+uses this to make N concurrent transactions pay a single fsync."
   (let* ((id (wal-next-id wal))
          (timestamp (get-universal-time-ms))
          (record (make-tx-record :id id
@@ -100,7 +106,8 @@ a TX-RECORD with the assigned transaction id."
       (write-sequence (uint32-to-octets (length payload)) stream)
       (write-sequence payload stream)
       (finish-output stream)
-      (sb-posix:fsync (sb-sys:fd-stream-fd stream))
+      (when sync-p
+        (sb-posix:fsync (sb-sys:fd-stream-fd stream)))
       (incf (wal-position wal) (+ 4 (length payload)))
       (incf (wal-next-id wal)))
     record))

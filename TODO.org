@@ -374,12 +374,27 @@ tested and proven (no PRs).  Each item notes what it unlocks.
 - [X] README quick start rewritten to the working flow
 - [X] .vorg.db untracked and history rewritten away
 
-** P1: group commit (WAL batching)
+** P1: group commit (WAL batching) [DONE]
 
 Batch concurrent transaction submissions into a single WAL fsync.
 The fsync is the latency floor; batching turns N waits into one.
 Unlocks: high write throughput without changing the single-writer
 model.  Smallest change, biggest write-path win; do first.
+
+- [X] WAL-APPEND :SYNC-P NIL defers the fsync; WAL-SYNC completes it
+- [X] TRANSACT submits to a pending queue; one leader thread drains,
+      appends each transaction without syncing, and fsyncs once per
+      batch under the transactor lock
+- [X] Validation in the submitting thread (restarts stay interactive);
+      re-validation in the leader catches schema races inside a batch
+- [X] Basis views republished per transaction (full-db AND db slots),
+      so peers syncing through TRANSACTOR-DB stay correct
+- [X] MAKE-TRANSACTOR :GROUP-COMMIT NIL keeps the direct path
+- [X] Tests: single-threaded, 8-thread concurrency (unique consecutive
+      tx-ids, one WAL record each, final basis complete), durability
+      replay after reopen, validation-error isolation, disabled path
+
+**Phase 11 P1 results: 746 checks, 0 fail.**
 
 ** P2: multi-threaded read serving (was Phase 10 P3)
 

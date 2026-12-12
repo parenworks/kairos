@@ -347,3 +347,158 @@
     (let ((hist (kairos/transactor:db-history (kairos/transactor:transactor-db tx))))
       (let ((datoms (kairos/transactor:view-lookup-entity hist 1)))
         (is (= 2 (length datoms)))))))
+
+;; ── Group commit ──
+
+(test group-commit-single-thread
+  "The group-commit path commits a single submitter's transaction and
+publishes the new basis (the default path with a WAL)."
+  (let ((path "/tmp/test-group-commit-single.log"))
+    (uiop:delete-file-if-exists path)
+    (unwind-protect
+         (let* ((wal (kairos/storage/wal:make-wal path))
+                (tx (kairos/transactor:make-transactor :wal wal
+                                                       :schema (make-test-schema))))
+           (let ((view (kairos/transactor:transact
+                        tx (list (kairos/datom:make-datom 1 :person/name "Alice")))))
+             (is (= 1 (kairos/transactor:basis-tx-id view)))
+             (is (eq view (kairos/transactor:transactor-db tx)))
+             (is (= 1 (length (kairos/transactor:view-lookup-entity
+                               (kairos/transactor:transactor-db tx) 1)))))
+           (kairos/storage/wal:wal-close wal))
+      (uiop:delete-file-if-exists path))))
+
+(defun %group-commit-worker (tx i per-thread lock box)
+  "Submit PER-THREAD transactions from one thread: entity ids unique to
+(I, J). Views land in (CAR BOX), errors in (CDR BOX), both under LOCK.
+A helper so the group-commit test stays flat."
+  (loop for j below per-thread
+        do (handler-case
+               (let ((view (kairos/transactor:transact
+                            tx
+                            (list (kairos/datom:make-datom
+                                   (+ 1 (* i per-thread) j)
+                                   :person/age
+                                   (+ (* i per-thread) j))))))
+                 (bt:with-lock-held (lock)
+                   (push view (car box))))
+             (error (e)
+               (bt:with-lock-held (lock)
+                 (push e (cdr box)))))))
+
+(test group-commit-concurrent
+  "Concurrent submitters all commit; every transaction lands in the WAL
+exactly once with a unique, consecutive tx-id; the final basis sees all
+of them."
+  (let ((path "/tmp/test-group-commit-concurrent.log")
+        (threads 8)
+        (per-thread 5))
+    (uiop:delete-file-if-exists path)
+    (unwind-protect
+         (let* ((wal (kairos/storage/wal:make-wal path))
+                (tx (kairos/transactor:make-transactor
+                     :wal wal :schema (make-test-schema)))
+                (lock (bt:make-lock))
+                (box (cons nil nil)))
+           (let ((workers
+                   (loop for i below threads
+                         collect (bt:make-thread
+                                  (lambda ()
+                                    (%group-commit-worker
+                                     tx i per-thread lock box))))))
+             (mapc #'bt:join-thread workers))
+           (is (null (cdr box)) "~A" (cdr box))
+           (is (= (* threads per-thread) (length (car box))))
+           ;; Every transaction id unique and consecutive from 1.
+           (let ((ids (sort (mapcar #'kairos/transactor:basis-tx-id
+                                    (car box))
+                            #'<)))
+             (is (equal (loop for id from 1 to (* threads per-thread)
+                              collect id)
+                        ids)))
+           ;; The WAL holds every transaction.
+           (is (= (* threads per-thread)
+                  (length (kairos/storage/wal:wal-read wal))))
+           ;; The final basis sees every datom.
+           (is (= (* threads per-thread)
+                  (length (kairos/transactor:view-scan-datoms
+                           (kairos/transactor:transactor-db tx)))))
+           (kairos/storage/wal:wal-close wal))
+      (uiop:delete-file-if-exists path))))
+
+(test group-commit-durability-replay
+  "After concurrent group commits, a fresh transactor on the same WAL
+replays every transaction."
+  (let ((path "/tmp/test-group-commit-replay.log"))
+    (uiop:delete-file-if-exists path)
+    (unwind-protect
+         (let* ((wal (kairos/storage/wal:make-wal path))
+                (tx (kairos/transactor:make-transactor :wal wal
+                                                       :schema (make-test-schema))))
+           (let ((threads
+                   (loop for i below 4
+                         collect (bt:make-thread
+                                  (lambda ()
+                                    (kairos/transactor:transact
+                                     tx (list (kairos/datom:make-datom i :person/age i))))))))
+             (mapc #'bt:join-thread threads))
+           (kairos/storage/wal:wal-close wal)
+           ;; Reopen and replay.
+           (let* ((wal2 (kairos/storage/wal:make-wal path))
+                  (tx2 (kairos/transactor:make-transactor :wal wal2
+                                                          :schema (make-test-schema))))
+             (is (= 4 (kairos/transactor:db-latest-tx
+                       (kairos/transactor:transactor-db tx2))))
+             (is (= 4 (length (kairos/transactor:view-scan-datoms
+                               (kairos/transactor:transactor-db tx2)))))
+             (kairos/storage/wal:wal-close wal2)))
+      (uiop:delete-file-if-exists path))))
+
+(test group-commit-validation-error-isolated
+  "A submitter whose datoms fail validation gets the error in its own
+thread; concurrent valid transactions commit regardless."
+  (let ((path "/tmp/test-group-commit-validation.log"))
+    (uiop:delete-file-if-exists path)
+    (unwind-protect
+         (let* ((wal (kairos/storage/wal:make-wal path))
+                (tx (kairos/transactor:make-transactor :wal wal
+                                                       :schema (make-test-schema)))
+                (bad-error nil)
+                (good-error nil))
+           (let ((bad (bt:make-thread
+                        (lambda ()
+                          (handler-case
+                              (kairos/transactor:transact
+                               tx (list (kairos/datom:make-datom 1 :no/such-attr "x")))
+                            (error (e) (setf bad-error e))))))
+                 (good (bt:make-thread
+                         (lambda ()
+                           (handler-case
+                               (kairos/transactor:transact
+                                tx (list (kairos/datom:make-datom 1 :person/name "Alice")))
+                             (error (e) (setf good-error e)))))))
+             (bt:join-thread bad)
+             (bt:join-thread good))
+           (is-true bad-error)
+           (is-false good-error)
+           ;; Only the valid transaction is in the WAL.
+           (is (= 1 (length (kairos/storage/wal:wal-read wal))))
+           (kairos/storage/wal:wal-close wal))
+      (uiop:delete-file-if-exists path))))
+
+(test group-commit-disabled-direct-path
+  "MAKE-TRANSACTOR :GROUP-COMMIT NIL keeps the direct one-fsync path."
+  (let ((path "/tmp/test-group-commit-disabled.log"))
+    (uiop:delete-file-if-exists path)
+    (unwind-protect
+         (let* ((wal (kairos/storage/wal:make-wal path))
+                (tx (kairos/transactor:make-transactor :wal wal
+                                                       :schema (make-test-schema)
+                                                       :group-commit nil)))
+           (is-false (kairos/transactor:transactor-group-commit-p tx))
+           (let ((view (kairos/transactor:transact
+                        tx (list (kairos/datom:make-datom 1 :person/name "Alice")))))
+             (is (eq view (kairos/transactor:transactor-db tx)))
+             (is (= 1 (length (kairos/storage/wal:wal-read wal)))))
+           (kairos/storage/wal:wal-close wal))
+      (uiop:delete-file-if-exists path))))

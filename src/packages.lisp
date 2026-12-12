@@ -593,6 +593,7 @@ enabling reverse navigation without scanning the EAVT index."))
   (:export #:transactor
            #:make-transactor
            #:transact
+           #:transactor-group-commit-p
            #:transactor-db
            #:transactor-wal
            #:transactor-schema
@@ -926,6 +927,7 @@ how many datoms are fetched per segment read."))
            #:connect
            #:disconnect
            #:transact
+           #:transactor-group-commit-p
            #:q
            #:q-first
            #:q-all
@@ -990,6 +992,7 @@ executed many times with different inputs."))
                 #:connect
                 #:disconnect
                 #:transact
+           #:transactor-group-commit-p
                 #:q
                 #:q-first
                 #:q-all
@@ -1019,6 +1022,7 @@ executed many times with different inputs."))
   (:export #:connect
            #:disconnect
            #:transact
+           #:transactor-group-commit-p
            #:q
            #:q-first
            #:q-all
