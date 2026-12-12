@@ -143,22 +143,44 @@
         (is (= 1 (kairos/checkpoint:checkpoint-tx-id saved)))
         (is (equal "First" (datom-v (aref (kairos/checkpoint:checkpoint-datoms saved) 0))))))))
 
-(test rotated-log-cannot-replace-a-good-backup
+(test encrypted-backup-after-rotation
   (uiop:with-temporary-file (:pathname path :type "log")
     (uiop:with-temporary-file (:pathname backup :type "kdb")
-      (let ((checkpoint (kairos/checkpoint:checkpoint-path path))
-            (tx (make-transactor :schema (project-schema) :wal (make-wal path))))
+      (let* ((checkpoint (kairos/checkpoint:checkpoint-path path))
+             (key (kairos/crypto:derive-keys (kairos/crypto:generate-master-secret)))
+             (tx (make-transactor :schema (project-schema) :wal (make-wal path :encryption-key key))))
         (assert (not (probe-file checkpoint)))
         (unwind-protect
              (progn
                (transact tx (list (task 1 "Original")))
+               (kairos/checkpoint:checkpoint-and-truncate tx)
+               (transact tx (list (task 1 "Later") (task 12 "Second")))
                (kairos/backup:backup-to-file tx backup)
-               (let ((original (kairos/backup::read-file-bytes backup)))
-                 (kairos/checkpoint:checkpoint-and-truncate tx)
-                 (signals error (kairos/backup:backup-to-file tx backup))
-                 (transact tx (list (task 2 "Later")))
-                 (signals error (kairos/backup:backup-to-file tx backup))
-                 (is (equalp original (kairos/backup::read-file-bytes backup)))))
+               (dolist (file (list checkpoint backup))
+                 (is (null (search (babel:string-to-octets "Original")
+                                   (kairos/backup::read-file-bytes file)))))
+               (signals error (kairos/checkpoint:load-checkpoint checkpoint))
+               (signals error (kairos/backup:restore-from-file backup))
+               (uiop:with-temporary-file (:pathname dest :type "log")
+                 (let ((target (kairos/checkpoint:checkpoint-path dest)))
+                   (assert (not (probe-file target)))
+                   (unwind-protect
+                        (let ((restored (kairos/backup:restore-from-file
+                                         backup :wal-path dest :encryption-key key)))
+                          (unwind-protect
+                               (progn
+                                 (is (= 2 (db-basis restored)))
+                                 (is (equal '(1) (fulltext-search (db-as-of (transactor-db restored) 1)
+                                                                  "original")))
+                                 (is (equal '(("next" . 13))
+                                            (nth-value 1 (transact restored (list (task "next" "New")))))))
+                            (wal-close (transactor-wal restored)))
+                          (signals error (kairos/backup:restore-from-file
+                                          backup :wal-path dest :encryption-key key))
+                          (kairos:with-db (dest :encryption-key key)
+                            (is (= 3 (kairos:db-basis)))
+                            (is (equal "New" (getf (kairos:entity 13) :task/name)))))
+                     (uiop:delete-file-if-exists target)))))
           (wal-close (transactor-wal tx))
           (uiop:delete-file-if-exists checkpoint))))))
 

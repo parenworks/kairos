@@ -46,10 +46,7 @@
              (kairos/storage/wal:wal-close (kairos/transactor:transactor-wal tx))
              (kairos/backup:backup-to-file tx backup-path))
            (multiple-value-bind (tx store)
-               (kairos/backup:restore-from-file
-                backup-path
-                :wal-path (merge-pathnames "test-restore-schema.log"
-                                           uiop:*temporary-directory*))
+               (kairos/backup:restore-from-file backup-path)
              (declare (ignore store))
              (let ((schema (kairos/transactor:transactor-schema tx)))
                (is-true (kairos/schema:schema-attribute schema :person/name))
@@ -75,7 +72,7 @@
                 backup-path
                 :wal-path restore-wal-path)
              (declare (ignore store))
-             ;; The restored transactor should have replayed the WAL
+             (wal-close (transactor-wal tx))
              (let ((db (kairos/transactor:transactor-db tx)))
                (is (>= (kairos/transactor:db-latest-tx db) 3))
                (let ((alice (kairos/transactor:view-lookup-entity db 1)))
@@ -97,6 +94,7 @@
                                  bob))))))
       (uiop:delete-file-if-exists backup-path)
       (uiop:delete-file-if-exists wal-path)
+      (uiop:delete-file-if-exists (kairos/checkpoint:checkpoint-path restore-wal-path))
       (uiop:delete-file-if-exists restore-wal-path)))
 
 (test backup-with-block-store
@@ -131,7 +129,7 @@
                 backup-path
                 :block-store-dir restore-block-dir
                 :wal-path restore-wal-path)
-             (declare (ignore tx))
+             (wal-close (transactor-wal tx))
              (is (= 2 (length (block-store-list store))))
              ;; Verify block data is preserved
              (let ((blocks (block-store-list store)))
@@ -144,6 +142,7 @@
       (uiop:delete-file-if-exists backup-path)
       (uiop:delete-file-if-exists wal-path)
       (uiop:delete-file-if-exists restore-wal-path)
+      (uiop:delete-file-if-exists (kairos/checkpoint:checkpoint-path restore-wal-path))
       (uiop:delete-directory-tree block-dir :if-does-not-exist :ignore :validate t)
       (uiop:delete-directory-tree restore-block-dir :if-does-not-exist :ignore :validate t))))
 
@@ -166,3 +165,31 @@
                (is (= version kairos/backup:+backup-version+)))))
       (uiop:delete-file-if-exists backup-path)
       (uiop:delete-file-if-exists wal-path))))
+
+(test legacy-archive-with-original-wal-framing
+  (uiop:with-temporary-file (:pathname path :stream out :element-type '(unsigned-byte 8))
+    (let* ((schema (conspack:encode (kairos/checkpoint::encode-schema-for-checkpoint
+                                     (make-backup-test-schema))))
+           (record (kairos/storage/wal::encode-tx-record
+                    (kairos/storage/wal::make-tx-record
+                     :id 1 :datoms (vector (make-datom 1 :person/name "Legacy"))))))
+      (kairos/checkpoint::write-uint32 out +backup-magic+)
+      (kairos/checkpoint::write-uint32 out 1)
+      (kairos/checkpoint::write-uint64 out (length schema))
+      (write-sequence schema out)
+      (kairos/checkpoint::write-uint64 out (+ 4 (length record)))
+      (kairos/checkpoint::write-uint32 out (length record))
+      (write-sequence record out)
+      (kairos/checkpoint::write-uint64 out 0))
+    :close-stream
+    (let ((tx (restore-from-file path)))
+      (is (equal "Legacy" (getf (view-pull (transactor-db tx) 1) :person/name))))))
+
+(test backup-damage-rejected-before-restore
+  (uiop:with-temporary-file (:pathname path)
+    (let ((tx (make-backup-test-transactor)))
+      (backup-to-file tx path)
+      (is (= 3 (db-basis (restore-from-file path))))
+      (with-open-file (out path :direction :output :if-exists :append :element-type '(unsigned-byte 8))
+        (write-byte 0 out))
+      (signals error (restore-from-file path)))))

@@ -3,7 +3,9 @@
 ;;;;
 ;;;; Backup and restore utilities for Kairos databases.
 ;;;;
-;;;; The backup format is a single file containing:
+;;;; V2 shares the checked snapshot format with checkpoints and includes
+;;;; the committed history rather than a potentially rotated WAL suffix.
+;;;; Legacy v1 archives remain readable:
 ;;;;   [4-byte magic: "KDB1"]
 ;;;;   [4-byte version: 1]
 ;;;;   [8-byte schema-size] [schema bytes (cl-conspack)]
@@ -11,190 +13,114 @@
 ;;;;   [8-byte block-count] [for each block:
 ;;;;     [4-byte id-length] [id-hex-string]
 ;;;;     [8-byte data-length] [data bytes]]
-;;;;
-;;;; Backup captures the WAL (for transaction history) and all content-
-;;;; addressed blocks (for segment/index data).  Restore recreates the
-;;;; block store and WAL, then replays the WAL to rebuild indexes.
 
 (in-package #:kairos/backup)
 
 (defconstant +backup-magic+ #x4B444231  ; "KDB1"
   "Magic number identifying a Kairos backup file.")
 
-(defconstant +backup-version+ 1
+(defconstant +backup-version+ 2
   "Backup format version.")
 
 ;; ── Backup ──
 
-(defun backup-to-file (transactor path &key block-store)
-  "Create a backup of TRANSACTOR's data at PATH.
-If BLOCK-STORE is provided, its blocks are included in the backup.
-If BLOCK-STORE is nil, only the WAL and schema are backed up. Version 1
-requires a complete WAL. It cannot represent a checkpoint or an in-memory
-database with committed data.
-
-Returns the number of bytes written."
+(defun backup-to-file (transactor path &key block-store encryption-key)
+  "Save the complete published basis, optionally including verified blocks.
+Use ENCRYPTION-KEY or inherit the WAL key. Return the number of bytes written."
   (bt:with-lock-held ((kairos/transactor::transactor-lock transactor))
-    ;; Check before opening the destination. After checkpoint rotation
-    ;; even a perfectly readable WAL can be missing the entire history.
-    (let ((wal (kairos/transactor:transactor-wal transactor)))
-      (when (kairos/transactor::transactor-write-failure transactor)
+    (let* ((wal (kairos/transactor:transactor-wal transactor))
+           (base (kairos/transactor:transactor-full-db transactor))
+           (key (or encryption-key (and wal (kairos/storage/wal:wal-encryption-key wal)))))
+      (when (or (kairos/transactor::transactor-write-failure transactor)
+                (and wal (kairos/storage/wal:wal-incomplete-p wal)))
         (error "Reopen the database before backing up an uncertain WAL."))
-      (multiple-value-bind (records incomplete) (when wal (kairos/storage/wal:wal-read wal))
-        (when (or incomplete
-                  (/= (length records) (kairos/transactor:db-basis transactor))
-                  (and records (/= 1 (kairos/storage/wal:tx-record-id (first records)))))
-          (error "Backup v1 requires a complete WAL starting at transaction 1. Preserve the checkpoint and WAL together.")))
+      (when (and (typep block-store 'kairos/storage/block:encrypted-block-store) (not key))
+        (error "Supply a backup key for encrypted blocks."))
       (when (and wal (probe-file path)
                  (or (equal (truename path) (truename (kairos/storage/wal:wal-path wal)))
                      (equal (truename path)
                             (probe-file (kairos/checkpoint:checkpoint-path
                                          (kairos/storage/wal:wal-path wal))))))
-        (error "Backup destination must not replace the WAL or checkpoint.")))
-    (write-backup transactor path block-store)))
-
-(defun write-backup (transactor path block-store)
-  (let ((schema (kairos/transactor:transactor-schema transactor))
-        (wal (kairos/transactor:transactor-wal transactor))
-        (blocks (when block-store
-                   (kairos/storage/block:block-store-list block-store)))
-        (total-bytes 0))
-    (kairos/checkpoint::with-durable-replacement (out path)
-      ;; Magic
-      (write-uint32 out +backup-magic+)
-      (incf total-bytes 4)
-      ;; Version
-      (write-uint32 out +backup-version+)
-      (incf total-bytes 4)
-      ;; Schema (cl-conspack encoded)
-      (let ((schema-bytes (conspack:encode (encode-schema-for-backup schema))))
-        (write-uint64 out (length schema-bytes))
-        (write-sequence schema-bytes out)
-        (incf total-bytes (+ 8 (length schema-bytes))))
-      ;; WAL (raw file content)
-      (let ((wal-bytes (if (and wal (probe-file (kairos/storage/wal:wal-path wal)))
-                           (read-file-bytes (kairos/storage/wal:wal-path wal))
-                           (make-array 0 :element-type '(unsigned-byte 8)))))
-        (write-uint64 out (length wal-bytes))
-        (write-sequence wal-bytes out)
-        (incf total-bytes (+ 8 (length wal-bytes))))
-      ;; Blocks
-      (let ((block-count (length blocks)))
-        (write-uint64 out block-count)
-        (incf total-bytes 8)
-        (dolist (id blocks)
-          (let* ((hex (kairos/storage/block:block-id-string id))
-                 (hex-bytes (babel:string-to-octets hex :encoding :ascii))
-                 (data (kairos/storage/block:block-store-get block-store id)))
-            ;; Block ID (as hex string)
-            (write-uint32 out (length hex-bytes))
-            (write-sequence hex-bytes out)
-            (incf total-bytes (+ 4 (length hex-bytes)))
-            ;; Block data
-            (write-uint64 out (length data))
-            (write-sequence data out)
-            (incf total-bytes (+ 8 (length data)))))))
-    total-bytes))
+        (error "Backup destination must not replace the WAL or checkpoint."))
+      (kairos/checkpoint::write-snapshot
+       path +backup-magic+ (kairos/transactor:basis-tx-id base)
+       (kairos/transactor:basis-schema base)
+       (kairos/transactor:view-scan-datoms (kairos/transactor:db-history base))
+       key
+       (when block-store
+         (loop for id in (kairos/storage/block:block-store-list block-store)
+               collect (list (kairos/storage/block:block-id-string id)
+                             (or (kairos/storage/block:block-store-get-verified block-store id)
+                                 (error "Missing backup block.")))))))))
 
 ;; ── Restore ──
 
-(defun restore-from-file (path &key block-store-dir wal-path)
-  "Restore a backup from PATH.
-BLOCK-STORE-DIR specifies where to recreate the block store.
-WAL-PATH specifies where to recreate the WAL.
+(defun read-legacy-backup (in key)
+  (flet ((field () (kairos/checkpoint::checkpoint-bytes in (read-uint64 in))))
+    (let* ((schema (kairos/checkpoint::decode-schema-from-checkpoint (conspack:decode (field))))
+           (base (kairos/transactor:make-basis :schema schema))
+           (log (field))
+           (blocks (loop repeat (read-uint64 in)
+                         collect (list (babel:octets-to-string
+                                        (kairos/checkpoint::checkpoint-bytes in (read-uint32 in))
+                                        :encoding :ascii)
+                                       (field)))))
+      (unless (= (file-position in) (file-length in)) (error "Trailing backup data."))
+      (uiop:with-temporary-file (:stream data :direction :io :element-type '(unsigned-byte 8))
+        (write-sequence log data)
+        (file-position data 0)
+        (multiple-value-bind (records torn) (kairos/storage/wal::read-records-from-stream data key)
+          (when torn (error "Incomplete WAL in legacy backup."))
+          (loop for record in records for expected from 1 do
+            (unless (= expected (kairos/storage/wal:tx-record-id record))
+              (error "Missing WAL prefix in legacy backup."))
+            (setf base (kairos/transactor:apply-transaction
+                        base (kairos/storage/wal:tx-record-datoms record) expected)))))
+      (values base blocks))))
 
-Returns (VALUES transactor block-store) where transactor has replayed
-the WAL and is ready for use."
-  (with-open-file (in path :direction :input
-                      :element-type '(unsigned-byte 8))
-    ;; Magic
-    (let ((magic (read-uint32 in)))
-      (unless (= magic +backup-magic+)
-        (error "Invalid backup file: bad magic ~A" magic)))
-    ;; Version
-    (let ((version (read-uint32 in)))
-      (unless (= version +backup-version+)
-        (error "Unsupported backup version: ~A" version)))
-    ;; Schema
-    (let* ((schema-size (read-uint64 in))
-           (schema-bytes (make-array schema-size :element-type '(unsigned-byte 8)))
-           (_ (read-sequence schema-bytes in))
-           (schema (decode-schema-from-backup (conspack:decode schema-bytes))))
-      (declare (ignore _))
-      ;; WAL
-      (let* ((wal-size (read-uint64 in))
-             (wal-bytes (make-array wal-size :element-type '(unsigned-byte 8)))
-             (_ (read-sequence wal-bytes in)))
-        (declare (ignore _))
-        (when wal-path
-          (with-open-file (out wal-path :direction :output
-                               :element-type '(unsigned-byte 8)
-                               :if-exists :supersede
-                               :if-does-not-exist :create)
-            (write-sequence wal-bytes out)))
-        ;; Blocks
-        (let* ((block-count (read-uint64 in))
-               (store (when block-store-dir
-                        (kairos/storage/block:make-file-block-store block-store-dir))))
-          (dotimes (i block-count)
-            (let* ((hex-len (read-uint32 in))
-                   (hex-bytes (make-array hex-len :element-type '(unsigned-byte 8)))
-                   (_ (read-sequence hex-bytes in))
-                   (hex (babel:octets-to-string hex-bytes :encoding :ascii))
-                   (data-len (read-uint64 in))
-                   (data (make-array data-len :element-type '(unsigned-byte 8)))
-                   (_ (read-sequence data in)))
-              (declare (ignore _))
-              (when store
-                (kairos/storage/block:block-store-put store data))))
-          ;; Create transactor and replay WAL
-          (let ((wal (when wal-path (kairos/storage/wal:make-wal wal-path)))
-                (tx (kairos/transactor:make-transactor :schema schema)))
-            (when wal
-              (setf (slot-value tx 'kairos/transactor::wal) wal)
-              (kairos/transactor:replay-wal tx))
-            (values tx store)))))))
+(defun read-backup (path key)
+  (with-open-file (in path :element-type '(unsigned-byte 8))
+    (unless (= (read-uint32 in) +backup-magic+) (error "Invalid backup magic."))
+    (ecase (read-uint32 in)
+      (1 (read-legacy-backup in key))
+      (2 (multiple-value-bind (snapshot blocks)
+             (kairos/checkpoint::read-snapshot in +backup-magic+ key)
+           (values (kairos/checkpoint:build-basis-from-datoms
+                    (kairos/checkpoint:checkpoint-datoms snapshot)
+                    (kairos/checkpoint:checkpoint-schema snapshot)
+                    (kairos/checkpoint:checkpoint-tx-id snapshot))
+                   blocks))))))
 
-;; ── Schema encoding for backup ──
-
-(defun encode-schema-for-backup (schema)
-  "Encode SCHEMA as a plist suitable for cl-conspack encoding."
-  (let ((attrs (hash-table-alist (kairos/schema:schema-attributes schema))))
-    (list :attributes
-          (mapcar (lambda (kv)
-                    (let ((attr (cdr kv)))
-                      (list :name (kairos/schema:attribute-name attr)
-                            :type (kairos/schema:attribute-type attr)
-                            :cardinality (kairos/schema:attribute-cardinality attr)
-                            :unique (kairos/schema:attribute-unique attr)
-                            :indexed (kairos/schema:attribute-indexed attr)
-                            :history (kairos/schema:attribute-history attr)
-                            :doc (kairos/schema:attribute-doc attr))))
-                  attrs))))
-
-(defun decode-schema-from-backup (encoded)
-  "Decode a schema from the backup format."
-  (let ((attrs (getf encoded :attributes)))
-    (apply #'kairos/schema:make-schema
-           (mapcar (lambda (a)
-                     (make-instance 'kairos/schema:attribute
-                                    :name (getf a :name)
-                                    :type (getf a :type)
-                                    :cardinality (getf a :cardinality)
-                                    :unique (getf a :unique)
-                                    :indexed (getf a :indexed)
-                                    :history (getf a :history)
-                                    :doc (getf a :doc)))
-                   attrs))))
-
-;; ── Helpers ──
-
-(defun write-uint32 (stream value)
-  "Write a 32-bit unsigned integer to STREAM (big-endian)."
-  (write-byte (ldb (byte 8 24) value) stream)
-  (write-byte (ldb (byte 8 16) value) stream)
-  (write-byte (ldb (byte 8  8) value) stream)
-  (write-byte (ldb (byte 8  0) value) stream))
+(defun restore-from-file (path &key block-store-dir wal-path encryption-key)
+  "Verify PATH first. Restore in memory or to an empty WAL-PATH.
+Return a ready transactor and the restored block store."
+  (multiple-value-bind (base blocks) (read-backup path encryption-key)
+    (loop for (hex bytes) in blocks do
+      (unless (equal hex (kairos/storage/block:block-id-string
+                          (kairos/storage/block:make-block-id bytes)))
+        (error "Backup block checksum mismatch.")))
+    (when wal-path (ensure-directories-exist wal-path))
+    (let ((wal (and wal-path (kairos/storage/wal:make-wal wal-path :encryption-key encryption-key)))
+          (ready nil))
+      (unwind-protect
+           (progn
+             (when (and wal (or (plusp (kairos/storage/wal:wal-position wal))
+                                (kairos/checkpoint:checkpoint-exists-p (kairos/storage/wal:wal-path wal))))
+               (error "Restore requires a fresh database destination."))
+             (let* ((tx (kairos/checkpoint::transactor-from-basis base wal))
+                    (backend (cond (block-store-dir
+                                    (kairos/storage/block:make-file-block-store block-store-dir))
+                                   (blocks (kairos/storage/block:make-memory-block-store))))
+                    (store (if (and encryption-key backend)
+                               (kairos/storage/block:make-encrypted-block-store backend encryption-key)
+                               backend)))
+               (dolist (block blocks) (kairos/storage/block:block-store-put store (second block)))
+               (when wal
+                 (kairos/checkpoint:create-checkpoint tx)
+                 (setf (kairos/storage/wal::wal-next-id wal) (1+ (kairos/transactor:db-basis tx))))
+               (setf ready t)
+               (values tx store)))
+        (when (and wal (not ready)) (kairos/storage/wal:wal-close wal))))))
 
 (defun read-uint32 (stream)
   "Read a 32-bit unsigned integer from STREAM (big-endian)."
@@ -202,17 +128,6 @@ the WAL and is ready for use."
           (ash (read-byte stream) 16)
           (ash (read-byte stream)  8)
           (ash (read-byte stream)  0)))
-
-(defun write-uint64 (stream value)
-  "Write a 64-bit unsigned integer to STREAM (big-endian)."
-  (write-byte (ldb (byte 8 56) value) stream)
-  (write-byte (ldb (byte 8 48) value) stream)
-  (write-byte (ldb (byte 8 40) value) stream)
-  (write-byte (ldb (byte 8 32) value) stream)
-  (write-byte (ldb (byte 8 24) value) stream)
-  (write-byte (ldb (byte 8 16) value) stream)
-  (write-byte (ldb (byte 8  8) value) stream)
-  (write-byte (ldb (byte 8  0) value) stream))
 
 (defun read-uint64 (stream)
   "Read a 64-bit unsigned integer from STREAM (big-endian)."
@@ -232,9 +147,3 @@ the WAL and is ready for use."
            (buf (make-array size :element-type '(unsigned-byte 8))))
       (read-sequence buf in)
       buf)))
-
-(defun hash-table-alist (ht)
-  "Convert a hash table to an alist."
-  (let (result)
-    (maphash (lambda (k v) (push (cons k v) result)) ht)
-    result))

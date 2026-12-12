@@ -22,7 +22,7 @@
         *transactor* nil
         *rule-db* nil))
 
-(defun connect (path &key (cache-capacity 4096) schema)
+(defun connect (path &key (cache-capacity 4096) schema encryption-key)
   "Open the WAL at PATH, recovering its checkpoint and subsequent writes.
 Use :MEMORY for an ephemeral database. Supply the original SCHEMA on
 reopen unless it is available from a checkpoint. Returns the peer."
@@ -40,7 +40,7 @@ reopen unless it is available from a checkpoint. Returns the peer."
                                 (plusp (file-length in))))
                      (error "Supply :SCHEMA to reopen a WAL without a checkpoint."))
                    (kairos/checkpoint:make-transactor-with-checkpoint
-                    path :schema schema))))
+                    path :schema schema :encryption-key encryption-key))))
          (peer (make-peer :transactor tx :schema (transactor-schema tx)
                           :cache cache)))
     (peer-connect peer tx)
@@ -270,13 +270,14 @@ normally."
   "Retract the datom (E, A, V) within the current WITH-TRANSACTION body."
   (kairos/transactor:tx-retract e a v))
 
-(defmacro with-db ((path &key (cache-capacity 4096) schema) &body body)
+(defmacro with-db ((path &key (cache-capacity 4096) schema encryption-key) &body body)
   "Connect to the database at PATH, execute BODY, then disconnect.
 *PEER* and *TRANSACTOR* are bound dynamically for the duration of BODY."
   `(let ((*peer* nil) (*transactor* nil) (*rule-db* nil))
      (unwind-protect
           (progn
-            (connect ,path :cache-capacity ,cache-capacity :schema ,schema)
+            (connect ,path :cache-capacity ,cache-capacity :schema ,schema
+                           :encryption-key ,encryption-key)
             ,@body)
        (disconnect))))
 

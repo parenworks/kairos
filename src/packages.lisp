@@ -335,9 +335,9 @@ exact command to finish the import."))
   (:documentation
    "Backup and restore utilities for Kairos databases.
 
-The backup format captures the schema, WAL, and all content-addressed
-blocks into a single file.  Restore recreates the block store and WAL,
-then replays the WAL to rebuild indexes."))
+The backup format captures the schema, committed history and optional
+content-addressed blocks. Restore rebuilds the indexes and optionally
+creates a durable checkpoint with a new WAL."))
 
 (defpackage #:kairos/checkpoint
   (:use #:cl)

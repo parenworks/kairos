@@ -17,7 +17,7 @@
 (defconstant +checkpoint-magic+ #x4B435054  ; "KCPT"
   "Magic number identifying a Kairos checkpoint file.")
 
-(defconstant +checkpoint-version+ 1
+(defconstant +checkpoint-version+ 2
   "Checkpoint format version.")
 
 (defparameter *default-checkpoint-suffix* ".ckpt"
@@ -77,13 +77,16 @@ If the transactor has no WAL, PATH must be supplied."
       (error "Cannot create checkpoint: transactor has no WAL and no PATH supplied."))
     (when (and wal (kairos/storage/wal::wal-incomplete-p wal))
       (error "Recover the incomplete WAL before checkpointing."))
+    (when (and wal (not (kairos/storage/wal::wal-owner wal)))
+      (error "Checkpoint requires an open writer."))
     (when (and wal (equal (truename (kairos/storage/wal:wal-path wal)) (probe-file ckpt-path)))
       (error "Checkpoint and WAL must be different files."))
     ;; Get all datoms from the EAVT index (contains all datoms)
     (let ((all-datoms (kairos/index/eavt:eavt-range
                        (kairos/transactor:basis-index full-db :eavt)
                        0 (1- (ash 1 64)))))
-      (write-checkpoint-file ckpt-path tx-id schema all-datoms)
+      (write-snapshot ckpt-path +checkpoint-magic+ tx-id schema all-datoms
+                      (and wal (kairos/storage/wal:wal-encryption-key wal)))
       tx-id)))
 
 (defmacro with-durable-replacement ((out path) &body body)
@@ -92,6 +95,8 @@ the directory before permitting a dependent operation such as rotation."
   (let ((tmp (gensym "TEMP")) (target (gensym "TARGET")))
     `(let ((,target (merge-pathnames ,path)))
        (ensure-directories-exist ,target)
+       (when (equal (pathname-type ,target) "kairos-lock")
+         (error "Cannot replace a writer lock."))
        (uiop:with-temporary-file
            (:pathname ,tmp :stream ,out :direction :output :keep t
             :directory (uiop:pathname-directory-pathname ,target)
@@ -106,34 +111,17 @@ the directory before permitting a dependent operation such as rotation."
          (kairos/storage/wal::sync-parent-directory ,target)
          (kairos/storage/wal::boundary :directory-synced)))))
 
-(defun write-checkpoint-file (path tx-id schema datoms)
-  "Write a checkpoint file to PATH.
-Format:
-  [4-byte magic: KCPT]
-  [4-byte version: 1]
-  [8-byte tx-id]
-  [8-byte schema-size] [schema bytes (cl-conspack)]
-  [8-byte datom-count]
-  [for each datom: encode-datom]"
-  (with-durable-replacement (out path)
-    ;; Magic
-    (write-uint32 out +checkpoint-magic+)
-    ;; Version
-    (write-uint32 out +checkpoint-version+)
-    ;; TX-ID
-    (write-uint64 out tx-id)
-    ;; Schema (cl-conspack encoded, same format as backup)
-    (let ((schema-bytes (conspack:encode (encode-schema-for-checkpoint schema))))
-      (write-uint64 out (length schema-bytes))
-      (write-sequence schema-bytes out))
-    ;; Datoms
-    (let ((count (length datoms)))
-      (write-uint64 out count)
-      (dolist (d datoms)
-        (let ((encoded (kairos/datom:encode-datom d)))
-          (write-uint32 out (length encoded))
-          (write-sequence encoded out)))))
-  (values))
+(defun write-snapshot (path magic tx-id schema datoms key &optional blocks)
+  "Protect the entire v2 snapshot before writing any bytes to disk."
+  (let* ((form (list magic tx-id (encode-schema-for-checkpoint schema)
+                     (map 'vector #'kairos/datom:encode-datom datoms) blocks))
+         (bytes (kairos/storage/wal::protect-bytes (conspack:encode form) key)))
+    (with-durable-replacement (out path)
+      (write-uint32 out magic)
+      (write-uint32 out +checkpoint-version+)
+      (write-byte (if key 1 0) out)
+      (write-sequence bytes out))
+    (+ 9 (length bytes))))
 
 ;; ── Load checkpoint ──
 
@@ -144,7 +132,19 @@ Format:
     (unless (= count (read-sequence bytes in)) (error "Truncated checkpoint."))
     bytes))
 
-(defun load-checkpoint (path)
+(defun read-snapshot (in magic key)
+  "Validate the envelope before decoding the schema, datoms or blocks."
+  (unless (= (read-byte in) (if key 1 0))
+    (error "Snapshot encryption mode does not match supplied key."))
+  (let* ((bytes (checkpoint-bytes in (- (file-length in) (file-position in))))
+         (body (kairos/storage/wal::verify-bytes bytes key)))
+    (destructuring-bind (tag tx-id schema datoms blocks) (conspack:decode body)
+      (unless (= magic tag) (error "Wrong snapshot type."))
+      (values (make-checkpoint :tx-id tx-id :schema (decode-schema-from-checkpoint schema)
+                               :datoms (map 'vector #'kairos/datom:decode-datom datoms))
+              blocks))))
+
+(defun load-checkpoint (path &key encryption-key)
   "Load a checkpoint from PATH.
 Returns NIL for an absent checkpoint. Invalid or truncated files signal an error."
   (when (probe-file path)
@@ -155,7 +155,9 @@ Returns NIL for an absent checkpoint. Invalid or truncated files signal an error
           (error "Invalid checkpoint file: bad magic ~A" magic)))
       ;; Version
       (let ((version (read-uint32 in)))
-        (unless (= version +checkpoint-version+)
+        (when (= version +checkpoint-version+)
+          (return-from load-checkpoint (read-snapshot in +checkpoint-magic+ encryption-key)))
+        (unless (= version 1)
           (error "Unsupported checkpoint version: ~A" version)))
       ;; TX-ID
       (let ((tx-id (read-uint64 in)))
@@ -249,7 +251,7 @@ SCHEMA must match the stored replay identity when available."
 
 (defun recover-locked (wal schema)
   (let* ((ckpt-path (checkpoint-path (kairos/storage/wal:wal-path wal)))
-         (ckpt (load-checkpoint ckpt-path))
+         (ckpt (load-checkpoint ckpt-path :encryption-key (kairos/storage/wal:wal-encryption-key wal)))
          (cutoff (if ckpt (checkpoint-tx-id ckpt) 0))
          (base (if ckpt
                    (build-basis-from-datoms (checkpoint-datoms ckpt)
@@ -304,21 +306,20 @@ loaded from it and only WAL records with tx-id > checkpoint-tx-id are
 replayed.  If no checkpoint exists, all WAL records are replayed from
 scratch (same as MAKE-TRANSACTOR).
 
-SCHEMA (if provided) overrides the checkpoint's schema."
+SCHEMA, if provided, must match the checkpoint's schema."
   (multiple-value-bind (basis wal)
       (recover-from-checkpoint wal-path :encryption-key encryption-key
                                         :schema schema)
-    (let ((tx (kairos/transactor:make-transactor
-               :wal nil
-               :schema (kairos/transactor:basis-schema basis))))
-      ;; Install the recovered basis and WAL
-      (setf (kairos/transactor:transactor-full-db tx) basis
-            (slot-value tx 'kairos/transactor::wal) wal
-            (slot-value tx 'kairos/transactor::db)
-            (kairos/transactor:make-basis-view basis))
-      (kairos/transactor::reserve-entity-ids
-       tx (kairos/transactor:view-scan-datoms (kairos/transactor:db-history basis)))
-      tx)))
+    (transactor-from-basis basis wal)))
+
+(defun transactor-from-basis (basis wal)
+  (let ((tx (kairos/transactor:make-transactor :schema (kairos/transactor:basis-schema basis))))
+    (setf (kairos/transactor:transactor-full-db tx) basis
+          (slot-value tx 'kairos/transactor::wal) wal
+          (slot-value tx 'kairos/transactor::db) (kairos/transactor:make-basis-view basis))
+    (kairos/transactor::reserve-entity-ids
+     tx (kairos/transactor:view-scan-datoms (kairos/transactor:db-history basis)))
+    tx))
 
 ;; ── WAL rotation ──
 
