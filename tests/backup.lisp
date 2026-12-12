@@ -124,7 +124,7 @@
              (block-store-put store data2)
              (let ((tx (make-backup-test-transactor wal-path)))
                (kairos/storage/wal:wal-close (kairos/transactor:transactor-wal tx))
-               (kairos/backup:backup-to-file tx backup-path :block-store store))
+               (kairos/backup:backup-to-file tx backup-path :block-store store)))
            ;; Restore
            (multiple-value-bind (tx store)
                (kairos/backup:restore-from-file
@@ -165,4 +165,4 @@
                (is (= magic kairos/backup:+backup-magic+))
                (is (= version kairos/backup:+backup-version+)))))
       (uiop:delete-file-if-exists backup-path)
-      (uiop:delete-file-if-exists wal-path)))))
+      (uiop:delete-file-if-exists wal-path))))

@@ -101,7 +101,7 @@
                         rows))
       (is-true (find-if (lambda (r)
                           (string= "Carol" (cdr (assoc '?name r :test #'eq))))
-                        rows))))
+                        rows)))))
 
 (test e2e-query-constant-entity
   "Query with a constant entity id."
@@ -135,10 +135,10 @@
     (let ((db (kairos/transactor:transactor-db tx)))
       ;; tx 1: Acme, tx 2: Globex, tx 3: Alice, tx 4: Bob, tx 5: Carol
       (let ((db-at-3 (kairos/transactor:db-as-of db 3)))
-        ;; At tx 3, only Acme and Alice exist
+        ;; At tx 3 both companies and Alice exist.
         (let ((alice (kairos/transactor:view-lookup-entity db-at-3 1)))
-          (is (= 4 (length alice))  ; name, age, email, employer
-          (is-true (find "Alice" alice :key #'kairos/datom:datom-v :test #'string=))))
+          (is (= 4 (length alice)))  ; name, age, email, employer
+          (is-true (find "Alice" alice :key #'kairos/datom:datom-v :test #'equal)))
         (let ((carol (kairos/transactor:view-lookup-entity db-at-3 3)))
           (is (null carol) "Carol should not exist at tx 3")))
       (let ((db-at-5 (kairos/transactor:db-as-of db 5)))
@@ -276,7 +276,7 @@
              (is-true (find-if (lambda (r)
                                  (and (string= "Alice" (cdr (assoc '?name r :test #'eq)))
                                       (string= "Acme" (cdr (assoc '?company r :test #'eq)))))
-                               rows))))
+                               rows)))
            ;; Entity lookup
            (let ((ent (kairos/api:entity 1)))
              (is (string= "Alice" (getf ent :person/name)))
@@ -285,14 +285,14 @@
            (transact (list (kairos/datom:make-datom 1 :person/name "Alicia")))
            (let ((hist (kairos/api:db-history)))
              (let ((all-datoms (kairos/transactor:view-lookup-entity hist 1)))
-               (is-true (find "Alice" all-datoms :key #'kairos/datom:datom-v :test #'string=))
-               (is-true (find "Alicia" all-datoms :key #'kairos/datom:datom-v :test #'string=))))
+               (is-true (find "Alice" all-datoms :key #'kairos/datom:datom-v :test #'equal))
+               (is-true (find "Alicia" all-datoms :key #'kairos/datom:datom-v :test #'equal))))
            ;; Current state should show "Alicia"
            (let ((ent (kairos/api:entity 1)))
              (is (string= "Alicia" (getf ent :person/name))))
            ;; As-of query: tx 1 should see "Alice"
            (let ((old-db (kairos/api:db-as-of 1)))
              (let ((datoms (kairos/transactor:view-lookup-entity old-db 1)))
-               (is-true (find "Alice" datoms :key #'kairos/datom:datom-v :test #'string=))
-               (is-false (find "Alicia" datoms :key #'kairos/datom:datom-v :test #'string=)))))
+               (is-true (find "Alice" datoms :key #'kairos/datom:datom-v :test #'equal))
+               (is-false (find "Alicia" datoms :key #'kairos/datom:datom-v :test #'equal)))))
       (kairos/api:disconnect))))

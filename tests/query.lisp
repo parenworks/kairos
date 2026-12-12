@@ -423,7 +423,7 @@
                                #'string-lessp))
               (str-names (sort (mapcar (lambda (r) (cdr (assoc '?name r :test #'eq))) streamed)
                                #'string-lessp)))
-          (is (equal reg-names str-names))))))
+          (is (equal reg-names str-names)))))))
 
 (test streaming-batch-size
   "Streaming with small batch size produces correct number of batches."
@@ -459,8 +459,6 @@
                         (push (cdr (assoc '?name row :test #'eq)) names)))))
           (is (= 3 count))
           (is (= 3 (length names))))))))
-)
-
 
 (defun descend-input (op)
   "Descend one input level through wrapper operations (distinct,
