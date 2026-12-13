@@ -61,7 +61,7 @@ Returns the new view and the tempid mapping as a second value."
 (defun split-view-options (args)
   "Split the Q argument property list ARGS into three values: the
 property list with view options removed from its :in list, the view
-option keyword (:AS-OF, :SINCE, or :HISTORY, or NIL), and the view
+option keyword (:AS-OF, :AT-TIME, :SINCE, or :HISTORY, or NIL), and the view
 option's value form.
 
 The :in list may mix input variables with at most one view option
@@ -95,17 +95,16 @@ runtime."
                           (error "Q: :history needs a value, e.g. (:history t)"))
                         (setf view-kind :history
                               view-value (pop rest)))
-                       ((or (eq item :as-of) (eq item :since))
+                       ((member item '(:as-of :since :at-time))
                         (when view-kind
                           (error "Q: at most one view option per query, got ~S and ~S"
                                  view-kind item))
                         (unless rest
-                          (error "Q: ~S needs a transaction id, e.g. (:~A 5)"
-                                 item item))
+                          (error "Q: ~S needs a value." item))
                         (setf view-kind item
                               view-value (pop rest)))
                        ((keywordp item)
-                        (error "Q: unsupported :in option ~S (expected :as-of, :since, or :history)"
+                        (error "Q: unsupported :in option ~S (expected :as-of, :at-time, :since, or :history)"
                                item))
                        (t (push item vars))))
             (if vars
@@ -122,6 +121,7 @@ ARGS is a property list with keys:
   :where    - list of clauses (required)
   :in       - input variables, plus at most one view option:
               (:as-of TX-ID)  query the database as of a transaction
+              (:at-time MS)   query as of Unix milliseconds, inclusive
               (:since TX-ID)  only datoms asserted after a transaction
               (:history T)    all historical values, incl. retracted
   :with     - keep-but-not-return variables
@@ -150,6 +150,8 @@ Returns a list of result rows."
                      ((nil) '(kairos/peer:peer-db *peer*))
                      (:as-of `(kairos/transactor:db-as-of
                                (kairos/peer:peer-db *peer*) ,view-value))
+                     (:at-time `(kairos/transactor:db-at-time
+                                 (kairos/peer:peer-db *peer*) ,view-value))
                      (:since `(kairos/transactor:db-since
                                (kairos/peer:peer-db *peer*) ,view-value))
                      (:history '(kairos/transactor:db-history

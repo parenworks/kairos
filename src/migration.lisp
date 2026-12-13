@@ -162,6 +162,7 @@ This is called automatically before applying migrations."
          (schema (kairos/schema::copy-schema (kairos/transactor:basis-schema base)))
          (copy (kairos/transactor:make-basis
                 :schema schema :tx-id (kairos/transactor:basis-tx-id base)
+                :times (kairos/transactor::basis-times base)
                 :indexes (loop for order in '(:eavt :aevt :avet :vaet)
                                collect order collect (kairos/transactor:basis-index base order))
                 :stats (kairos/transactor:basis-stats base)

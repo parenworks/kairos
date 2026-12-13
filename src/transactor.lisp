@@ -10,6 +10,8 @@
 (defclass basis ()
   ((tx-id     :reader basis-tx-id :initarg :tx-id :initform 0
               :documentation "Transaction id of the last committed transaction.")
+   (times     :reader basis-times :initarg :times :initform nil
+              :documentation "Known suffix of Unix milliseconds, newest first. Shared by successive bases.")
    (indexes   :reader basis-indexes :initarg :indexes
               :initform (list :eavt (kairos/index/eavt:make-eavt-index)
                               :aevt (kairos/index/aevt:make-aevt-index)
@@ -41,9 +43,9 @@ indexes contain ALL datoms - both assertions (added-p=t) and
 retractions (added-p=nil) - so that time-travel views can be
 constructed without copying data."))
 
-(defun make-basis (&key tx-id indexes schema stats fulltext)
+(defun make-basis (&key tx-id indexes schema stats fulltext times)
   "Create a new BASIS."
-  (make-instance 'basis :tx-id (or tx-id 0)
+  (make-instance 'basis :tx-id (or tx-id 0) :times times
                         :indexes (or indexes
                                      (list :eavt (kairos/index/eavt:make-eavt-index)
                                            :aevt (kairos/index/aevt:make-aevt-index)
@@ -103,8 +105,8 @@ DB-HISTORY creates a view with history-p=t."))
                              :history-p history-p))
 
 (defun basis-view-tx-id (view)
-  "Return the tx-id of the view (the tx-max of its source)."
-  (basis-tx-id (basis-view-source view)))
+  "Return the last transaction visible at this view's upper bound."
+  (min (basis-view-tx-max view) (basis-tx-id (basis-view-source view))))
 
 (defmethod basis-view-source ((basis basis))
   "A plain basis is its own source."
@@ -349,7 +351,8 @@ fsync path."
           (reserve-entity-ids transactor (kairos/storage/wal:tx-record-datoms record))
           (setf basis (apply-transaction basis
                                          (kairos/storage/wal:tx-record-datoms record)
-                                         (kairos/storage/wal:tx-record-id record))))
+                                         (kairos/storage/wal:tx-record-id record)
+                                         (kairos/storage/wal:tx-record-timestamp record))))
         (setf (slot-value transactor 'full-db) basis)
         (setf (slot-value transactor 'db) (make-basis-view basis))))))
 
@@ -398,7 +401,7 @@ retract historical values again or store a caller-owned datom in a basis."
      groups)
     (values (append audit-only changes) changes)))
 
-(defun apply-transaction (basis datoms tx-id)
+(defun apply-transaction (basis datoms tx-id &optional timestamp)
   "Apply DATOMS (a list or vector of DATOMs) to BASIS, returning a new
 basis.  Each datom's TX slot is set to TX-ID.  Both assertions and
 retractions are INSERTED into all four indexes - retractions are not
@@ -417,6 +420,9 @@ incur."
         (vaet (basis-index basis :vaet)))
     (multiple-value-bind (all changes) (transaction-changes basis datoms tx-id)
       (make-basis :tx-id tx-id
+                  :times (when timestamp
+                           (cons timestamp (when (= tx-id (1+ (basis-tx-id basis)))
+                                             (basis-times basis))))
                   :indexes (list :eavt (kairos/index/eavt:eavt-bulk-insert eavt all)
                                  :aevt (kairos/index/aevt:aevt-bulk-insert aevt all)
                                  :avet (kairos/index/avet:avet-bulk-insert avet all)
@@ -731,7 +737,10 @@ holds the condition to re-signal)."
   (let ((input (pending-tx-datoms pending)))
     (validate-datoms input (basis-schema basis))
     (multiple-value-bind (datoms tempids) (resolve-tempids tx input)
-      (let ((next (apply-transaction basis datoms (1+ (basis-tx-id basis)))))
+      ;; Sample once for the staged basis and WAL, even in a group commit.
+      (let* ((stamp (max (or (first (basis-times basis)) 0)
+                         (kairos/storage/wal::get-universal-time-ms)))
+             (next (apply-transaction basis datoms (1+ (basis-tx-id basis)) stamp)))
         (setf (pending-tx-resolved pending) datoms
               (pending-tx-tempids pending) tempids
               (pending-tx-result pending) (make-basis-view next))
@@ -748,8 +757,9 @@ Do not allow later commits to build on a possibly divergent in-memory state."
         (unless (= (kairos/storage/wal::wal-next-id wal)
                    (basis-tx-id (pending-tx-result p)))
           (error "WAL transaction sequence disagrees with the current basis."))
-        (kairos/storage/wal:wal-append wal (pending-tx-resolved p) :sync-p nil
-                                     :schema-id identity))
+        (kairos/storage/wal:wal-append
+         wal (pending-tx-resolved p) :sync-p nil :schema-id identity
+         :timestamp (first (basis-times (basis-view-source (pending-tx-result p))))))
       (kairos/storage/wal:wal-sync wal)
       (setf (transactor-write-failure tx) nil))))
 
@@ -984,30 +994,58 @@ This is a BASIS-VIEW showing only active (non-retracted) datoms."
 The view contains only datoms asserted at or before TX-ID that were
 still active (not retracted) at that point in time.  This enables
 time-travel queries without copying data."
-  (let ((source (if (typep basis 'basis-view)
-                    (basis-view-source basis)
-                    basis)))
-    (make-basis-view source :tx-min 0 :tx-max tx-id :history-p nil)))
+  (make-basis-view (basis-view-source basis) :tx-max (min tx-id (basis-tx-id basis))))
 
 (defun db-since (basis tx-id)
   "Return a database view of BASIS containing only datoms asserted
 after TX-ID.  Useful for incremental queries and change feed."
-  (let ((source (if (typep basis 'basis-view)
-                    (basis-view-source basis)
-                    basis)))
-    (make-basis-view source :tx-min (1+ tx-id) :tx-max most-positive-fixnum
-                     :history-p nil)))
+  (make-basis-view (basis-view-source basis) :tx-min (1+ tx-id) :tx-max (basis-tx-id basis)))
 
 (defun db-history (basis)
   "Return a historical view of BASIS that includes all values ever
 asserted and all retractions.  In a historical view, the same
 entity/attribute may have multiple values, each tagged with its
 transaction id, and retractions are visible as datoms with added-p=nil."
-  (let ((source (if (typep basis 'basis-view)
-                    (basis-view-source basis)
-                    basis)))
-    (make-basis-view source :tx-min 0 :tx-max most-positive-fixnum
-                     :history-p t)))
+  (make-basis-view (basis-view-source basis) :tx-max (basis-tx-id basis) :history-p t))
+
+(defun transaction-time (basis tx-id)
+  "Unix milliseconds for TX-ID, or NIL for an unclocked or invisible transaction."
+  (when (<= 1 tx-id (basis-tx-id basis))
+    (let ((source (basis-view-source basis)))
+      (nth (- (basis-tx-id source) tx-id) (basis-times source)))))
+
+(defun transaction-at (basis unix-ms)
+  "Last recorded transaction at or before UNIX-MS. Ties go to the higher id.
+Return zero before a complete history. Never guess across missing legacy times."
+  (check-type unix-ms integer)
+  (let* ((source (basis-view-source basis))
+         (id (basis-tx-id basis)))
+    (dolist (stamp (nthcdr (- (basis-tx-id source) id) (basis-times source)))
+      (when (<= stamp unix-ms) (return-from transaction-at id))
+      (decf id))
+    (unless (zerop id)
+      (error "Time unavailable through b~D. Enter a basis number." id))
+    0))
+
+(defun db-at-time (basis unix-ms)
+  "Return a snapshot pinned to the last transaction at or before UNIX-MS."
+  (db-as-of basis (transaction-at basis unix-ms)))
+
+(defun db-diff (basis from to)
+  "Return two lists of active assertions added and removed between FROM and TO.
+Compare facts, not assertion ids: retracting and restoring a value cancels out."
+  (unless (<= 0 from to (basis-tx-id basis)) (error "Invalid comparison range."))
+  (let ((old (view-scan-datoms (db-as-of basis from)))
+        (new (view-scan-datoms (db-as-of basis to)))
+        (prior (make-hash-table :test 'equal))
+        (added nil))
+    (flet ((key (d)
+             (let ((v (kairos/datom:datom-v d)))
+               (list (kairos/datom:datom-e d) (kairos/datom:datom-a d)
+                     (if (and (vectorp v) (not (stringp v))) (cons :bytes (coerce v 'list)) v)))))
+      (dolist (d old) (setf (gethash (key d) prior) t))
+      (dolist (d new) (unless (remhash (key d) prior) (push d added)))
+      (values (nreverse added) (loop for d in old when (gethash (key d) prior) collect d)))))
 
 (defun db-basis (transactor)
   "Return the current basis token of TRANSACTOR.

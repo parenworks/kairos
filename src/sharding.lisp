@@ -90,6 +90,7 @@ Writes copy affected paths in memory. Call again to persist a new snapshot."
                        groups stores)))
       (kairos/transactor:make-basis
        :schema schema :tx-id head :stats (kairos/transactor:basis-stats basis)
+       :times (kairos/transactor::basis-times basis)
        :fulltext (kairos/transactor:basis-fulltext basis)
        :indexes
        (loop for (order . class) in *index-classes*

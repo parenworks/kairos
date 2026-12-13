@@ -716,6 +716,7 @@ enabling reverse navigation without scanning the EAVT index."))
            #:db-since
            #:db-history
            #:db-basis
+           #:transaction-time #:transaction-at #:db-at-time #:db-diff
            #:db-latest-tx
            #:basis
            #:make-basis
@@ -1070,6 +1071,7 @@ how many datoms are fetched per segment read."))
            #:db-since
            #:db-history
            #:db-basis
+           #:transaction-time #:transaction-at #:db-at-time #:db-diff
            ;; Schema
            #:defattribute
            #:defschema
@@ -1139,6 +1141,7 @@ executed many times with different inputs."))
                 #:db-since
                 #:db-history
                 #:db-basis
+                #:transaction-time #:transaction-at #:db-at-time #:db-diff
                 #:defattribute
                 #:defschema
                 #:with-transaction
@@ -1174,6 +1177,7 @@ executed many times with different inputs."))
            #:db-since
            #:db-history
            #:db-basis
+           #:transaction-time #:transaction-at #:db-at-time #:db-diff
            #:defattribute
            #:defschema
            #:with-transaction

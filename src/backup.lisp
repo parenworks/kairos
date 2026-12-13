@@ -19,7 +19,7 @@
 (defconstant +backup-magic+ #x4B444231  ; "KDB1"
   "Magic number identifying a Kairos backup file.")
 
-(defconstant +backup-version+ 2
+(defconstant +backup-version+ 3
   "Backup format version.")
 
 ;; ── Backup ──
@@ -46,7 +46,7 @@ Use ENCRYPTION-KEY or inherit the WAL key. Return the number of bytes written."
        path +backup-magic+ (kairos/transactor:basis-tx-id base)
        (kairos/transactor:basis-schema base)
        (kairos/transactor:view-scan-datoms (kairos/transactor:db-history base))
-       key
+       key (kairos/transactor::basis-times base)
        (when block-store
          (loop for id in (kairos/storage/block:block-store-list block-store)
                collect (list (kairos/storage/block:block-id-string id)
@@ -75,21 +75,25 @@ Use ENCRYPTION-KEY or inherit the WAL key. Return the number of bytes written."
             (unless (= expected (kairos/storage/wal:tx-record-id record))
               (error "Missing WAL prefix in legacy backup."))
             (setf base (kairos/transactor:apply-transaction
-                        base (kairos/storage/wal:tx-record-datoms record) expected)))))
+                        base (kairos/storage/wal:tx-record-datoms record) expected
+                        (kairos/storage/wal:tx-record-timestamp record))))))
       (values base blocks))))
 
 (defun read-backup (path key)
   (with-open-file (in path :element-type '(unsigned-byte 8))
     (unless (= (read-uint32 in) +backup-magic+) (error "Invalid backup magic."))
-    (ecase (read-uint32 in)
-      (1 (read-legacy-backup in key))
-      (2 (multiple-value-bind (snapshot blocks)
-             (kairos/checkpoint::read-snapshot in +backup-magic+ key)
+    (let ((version (read-uint32 in)))
+      (ecase version
+        (1 (read-legacy-backup in key))
+        ((2 3)
+         (multiple-value-bind (snapshot blocks)
+             (kairos/checkpoint::read-snapshot in +backup-magic+ key version)
            (values (kairos/checkpoint:build-basis-from-datoms
                     (kairos/checkpoint:checkpoint-datoms snapshot)
                     (kairos/checkpoint:checkpoint-schema snapshot)
-                    (kairos/checkpoint:checkpoint-tx-id snapshot))
-                   blocks))))))
+                    (kairos/checkpoint:checkpoint-tx-id snapshot)
+                    :times (kairos/checkpoint::checkpoint-times snapshot))
+                   blocks)))))))
 
 (defun restore-from-file (path &key block-store-dir wal-path encryption-key)
   "Verify PATH first. Restore in memory or to an empty WAL-PATH.

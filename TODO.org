@@ -8,7 +8,11 @@ Kairos is experimental. The supported durability model is a single
 writer on a local filesystem. Phase 12 records the current evidence
 and remaining verification work. Earlier phase counts are historical.
 
-**Current: 1,079 checks, 0 failures, 0 skips.**
+**Current: 1,104 checks, 0 failures, 0 skips.**
+
+* Transaction history
+- [X] Timestamp lookup, bounded historical views and net fact comparison.
+- [X] Preserve recorded time through recovery, migration and v3 snapshots.
 
 * Phase 1: Core data model [3/3] - COMPLETE
 

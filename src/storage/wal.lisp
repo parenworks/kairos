@@ -174,7 +174,7 @@ decrypted and WAL-READ will signal DECRYPTION-FAILED."
              (not (equalp fingerprint (tx-record-schema-id record))))
     (error "Schema differs from WAL transaction ~D." (tx-record-id record))))
 
-(defun wal-append (wal datoms &key (sync-p t) schema-id)
+(defun wal-append (wal datoms &key (sync-p t) schema-id (timestamp (get-universal-time-ms)))
   "Append a transaction (containing DATOMS) to WAL and return a
 TX-RECORD with the assigned transaction id.
 
@@ -187,7 +187,6 @@ uses this to make N concurrent transactions pay a single fsync."
     (error "Incomplete last WAL record at ~A. Recover the valid prefix before appending."
            (wal-path wal)))
   (let* ((id (wal-next-id wal))
-         (timestamp (get-universal-time-ms))
          (record (make-tx-record :id id
                                  :datoms (coerce datoms 'vector)
                                  :schema-id schema-id :timestamp timestamp))
@@ -392,10 +391,8 @@ Format:
 
 (defun get-universal-time-ms ()
   "Return current time as milliseconds since Unix epoch."
-  (let ((now (get-universal-time)))
-    ;; get-universal-time is seconds since 1900-01-01
-    ;; Unix epoch is 1970-01-01 = 2208988800 seconds later
-    (* (- now 2208988800) 1000)))
+  (multiple-value-bind (seconds microseconds) (sb-ext:get-time-of-day)
+    (+ (* seconds 1000) (floor microseconds 1000))))
 
 ;;; ── Docstrings for auto-generated accessors ──
 

@@ -118,6 +118,16 @@ engine.
           :where ((?p :person/name ?name))
           :in (:history t))
 
+;; Recorded time in Unix milliseconds. Keep a single basis for comparisons.
+(let* ((db (kairos:db))
+       (ms (kairos:transaction-time db 1)))
+  (when ms
+    (kairos:q :select (?name) :where ((?p :person/name ?name))
+              :in (:at-time ms))
+    (kairos:db-at-time db ms))
+  (multiple-value-bind (added removed) (kairos:db-diff db 1 2)
+    (list added removed)))
+
 ;; Define a rule and use it
 (kairos:defrule (ancestor ?a ?d)
   (or (parent ?a ?d)
@@ -187,7 +197,7 @@ AES-256-CTR with HMAC-SHA256 authentication (encrypt-then-MAC).
 Pass =:encryption-key= to CONNECT or WITH-DB to encrypt new WAL records,
 checkpoints and backups. Version 1 checkpoints are plaintext and are
 not automatically rewritten. Protect those files and exports separately.
-Keep the same key available for recovery. Unencrypted version 2 snapshots
+Keep the same key available for recovery. Unencrypted version 2 and 3 snapshots
 and new WAL frames have SHA-256 integrity checks, not authentication.
 
 #+begin_src lisp
@@ -411,9 +421,27 @@ the generated reference, so the gap is always visible.
 - bordeaux-threads, ironclad, cl-ppcre, iolib, cl-conspack, babel,
   ieee-floats, cl-fad, sb-posix, cl+ssl
 
+* Transaction time
+
+The writer samples Unix milliseconds when staging each transaction,
+clamping backward clock jumps to the prior recorded time. This is not
+an event date or the time of a hardware flush. The WAL and the published
+view use the same value. =transaction-at= returns the highest id recorded
+at or before a cutoff, or zero before a fully dated history. Ties include
+all transactions at that millisecond. Use =db-as-of= for an exact id.
+Nested historical reads respect the upper transaction bound. =db-diff=
+compares active facts at two ordered ids, not intermediate events.
+
+Version 3 checkpoints and backups preserve the known timestamp suffix.
+Use this release or newer to read them. The WAL format is unchanged.
+Versions 1 and 2 remain readable; if old timestamps were lost at rotation,
+=transaction-time= returns NIL and an ambiguous time lookup signals an
+error. Use transaction ids for that prefix. A checkpoint with a matching
+unrotated WAL can recover its recorded times. No file dates are inferred.
+
 * Status
 
-Kairos is experimental. The Phase 12 reliability pass has 1,079
+Kairos is experimental. The current suite has 1,104
 passing FiveAM checks. See =TODO.org= for verification and limits.
 Run =python3 tools/crash-check.py= for isolated process interruption
 and simulated lost writes. For the concurrent task benchmark run

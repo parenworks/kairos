@@ -185,6 +185,7 @@ cached child pages. Metadata and full-text candidates remain resident."
                                                    id store :key-order keyword :cache cache)))))
     (kairos/transactor:make-basis
       :tx-id (kairos/transactor:basis-tx-id basis)
+      :times (kairos/transactor::basis-times basis)
       :indexes new-indexes
       :schema (kairos/transactor:basis-schema basis)
       :stats (kairos/transactor:basis-stats basis)

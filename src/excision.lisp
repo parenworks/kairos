@@ -29,4 +29,6 @@ the original head. Does not modify existing snapshots or durable storage."
                          (kairos/datom:datom-v d) tx-id))
         (loop for d in (kairos/transactor:view-scan-datoms history)
               when (>= (kairos/datom:datom-tx d) tx-id) collect d))
-       (kairos/transactor:basis-schema basis) head))))
+       (kairos/transactor:basis-schema basis) head
+       :times (loop for stamp in (kairos/transactor::basis-times basis)
+                    for id downfrom head to (max 1 tx-id) collect stamp)))))
