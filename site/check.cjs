@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const {chromium} = require('playwright-core');
 
-const origin = `http://127.0.0.1:${process.env.PORT || 5311}`;
+const origin = process.env.SITE_ORIGIN || `http://127.0.0.1:${process.env.PORT || 5311}`;
 
 async function check() {
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM || '/usr/bin/chromium'});

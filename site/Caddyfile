@@ -1,0 +1,15 @@
+kairos.paren.works {
+	encode zstd gzip
+	request_body {
+		max_size 16KB
+	}
+	@assets path /static/* /brand/*
+	header @assets >Cache-Control "public, max-age=3600"
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+	}
+	reverse_proxy 127.0.0.1:5311 {
+		flush_interval -1
+	}
+}

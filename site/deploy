@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Deploy only committed sources, with the same Fluxion revision on every host.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+host=${1:?Usage: site/deploy SSH_HOST [--stage|--activate]}
+mode=${2:---deploy}
+case "$mode" in --stage|--activate|--deploy) ;; *) exit 2 ;; esac
+test -z "$(git status --porcelain)" || { echo 'Commit changes before deploying.' >&2; exit 1; }
+rev=$(git rev-parse HEAD)
+fluxion=${FLUXION_ROOT:-../Fluxion}
+pin=581a530deb0db55456cc86d86b074113d789a539
+remote=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$host")
+base=/opt/kairos-site
+if [[ $mode == --activate ]]; then
+  dest=$("${remote[@]}" "readlink '$base/staged'")
+else
+  git -C "$fluxion" cat-file -e "$pin^{commit}"
+  dest=$("${remote[@]}" "mktemp -d $base/releases/$rev.XXXXXXXX")
+fi
+[[ $dest =~ ^/opt/kairos-site/releases/$rev\.[[:alnum:]]+$ ]]
+if [[ $mode != --activate ]]; then
+  git archive "$rev" kairos.asd src site brand README.org |
+    gzip | "${remote[@]}" "tar -xzf - -C '$dest'"
+  git -C "$fluxion" archive --prefix=Fluxion/ "$pin" fluxion.asd src client LICENSE |
+    gzip | "${remote[@]}" "tar -xzf - -C '$dest' && chmod 755 '$dest'"
+fi
+
+"${remote[@]}" "bash -seu -- '$dest' '$mode' '$pin'" <<'REMOTE'
+set -o pipefail
+base=/opt/kairos-site
+dest=$1
+mode=$2
+exec 9>>"$base/deploy.lock"
+flock -n 9
+cd "$dest/site"
+cmp kairos-site.service /etc/systemd/system/kairos-site.service
+link() {
+  ln -s "$1" "$base/.$2.$$"
+  mv -Tf "$base/.$2.$$" "$base/$2"
+}
+if [[ $mode != --activate ]]; then
+  install -d -o kairos-site -g kairos-site -m 700 "$base/build"
+  if ! runuser -u kairos-site -- env HOME="$base/build" XDG_CACHE_HOME="$base/build/cache" \
+      CL_SOURCE_REGISTRY="$dest/:$dest/Fluxion/:$base/deps//:" FLUXION_ROOT="$dest/Fluxion/" \
+      KAIROS_SITE_BUILD="$base/build/server.$$" QUICKLISP_SETUP=/nonexistent \
+      ./serve > "$dest/build.log" 2>&1; then
+    grep -m 12 -Ei 'unhandled|not found|error:|missing|fatal' "$dest/build.log" >&2 || true
+    echo "Build failed: $dest/build.log" >&2
+    exit 1
+  fi
+  mv "$base/build/server.$$" server
+  chown root:root server
+  chmod 755 server
+  printf '%s\n%s\n' "$dest" "$3" > "$dest/built"
+fi
+test "$(cat "$dest/built")" = "$(printf '%s\n%s' "$dest" "$3")"
+ready() {
+  local addr=http://127.0.0.1:$1
+  for _ in {1..40}; do
+    if curl -fs --max-time 3 "$addr/" | grep 'Earth orbit' >/dev/null &&
+       curl -fs --max-time 3 "$addr/static/fluxion.js" >/dev/null &&
+       curl -fs --max-time 3 "$addr/brand/mark.svg" >/dev/null; then
+      return 0
+    fi
+    sleep .25
+  done
+  return 1
+}
+test -z "$(ss -H -lnt 'sport = :25311')"
+PORT=25311 setpriv --reuid=kairos-site --regid=kairos-site --init-groups ./server &
+pid=$!
+trap 'kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
+ready 25311
+kill -TERM "$pid"
+wait "$pid"
+trap - EXIT
+echo "Verified $dest"
+if [[ $mode == --stage ]]; then
+  link "$dest" staged
+  exit 0
+fi
+old=$(readlink "$base/current" || true)
+if [[ -n $old ]]; then link "$old" previous; fi
+link "$dest" current
+if systemctl restart kairos-site.service && ready 5311 && systemctl is-active --quiet kairos-site.service; then
+  echo "Serving $dest"
+else
+  if [[ -n $old ]]; then
+    link "$old" current
+    systemctl restart kairos-site.service
+    ready 5311
+    echo "Restored $old" >&2
+  fi
+  exit 1
+fi
+REMOTE

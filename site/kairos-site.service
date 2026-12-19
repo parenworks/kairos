@@ -1,0 +1,29 @@
+[Unit]
+Description=Kairos project website
+After=network.target
+
+[Service]
+User=kairos-site
+Group=kairos-site
+WorkingDirectory=/opt/kairos-site/current/site
+ExecStart=/opt/kairos-site/current/site/server
+Environment=PORT=5311 KAIROS_SITE_SESSIONS=512
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+MemoryHigh=384M
+MemoryMax=512M
+CPUQuota=100%
+TasksMax=192
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

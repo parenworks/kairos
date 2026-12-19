@@ -5,7 +5,7 @@
 #+attr_html: :alt Kairos
 [[file:brand/github.png]]
 
-[[file:site/README.org][Run the interactive time travel demo]] · [[file:brand/README.org][Logos and media kit]]
+[[https://kairos.paren.works/][Website and interactive demo]] · [[file:site/README.org][Run locally]] · [[file:brand/README.org][Logos and media kit]]
 
 * What is Kairos?
 

@@ -39,3 +39,40 @@ are Latin WOFF2 subsets from Fontsource: Newsreader variable 5.3.1,
 Manrope variable 5.3.2 and IBM Plex Mono 400 5.3.2. Their SIL Open Font
 Licenses are in =site/static/= alongside the fonts. No external fonts,
 analytics or third-party scripts are loaded.
+
+* Production
+
+[[https://kairos.paren.works/][The live site]] runs as a standalone SBCL executable behind Caddy.
+Use =SITE_ORIGIN=https://kairos.paren.works node site/check.cjs= to test
+two independent sessions over TLS. Each demo session expires after
+30 minutes idle. The default limit is 512 retained sessions and 32
+live streams. At capacity the rest of the site remains readable.
+
+On a Linux system with systemd, SBCL, a C compiler, libfixposix
+development files and OpenSSL, create a system account and group
+called =kairos-site=. Prepare root-owned directories
+=/opt/kairos-site/releases= and =/opt/kairos-site/deps=. The latter
+must contain the offline ASDF dependency sources for Kairos, Fluxion,
+its Hunchentoot adapter and its client. Install =site/kairos-site.service=
+in =/etc/systemd/system/= and run =systemctl daemon-reload=.
+
+From a clean checkout with a sibling Fluxion clone containing the
+revision pinned in =site/deploy=, use a trusted administrative SSH host:
+
+#+begin_src sh
+./site/deploy HOST --stage
+./site/deploy HOST --activate
+#+end_src
+
+Staging tests the executable on loopback port 25311. Activation tests
+it again, switches the current symlink, restarts just the site on
+127.0.0.1:5311 and restores the previous release on a failed check.
+For subsequent releases =./site/deploy HOST= performs both steps.
+Restarting discards transient demo sessions. Review unit changes
+separately: deployment refuses to replace a differing service file.
+
+After the first successful activation, enable =kairos-site.service= at
+boot. Back up the existing Caddyfile, append the site block from
+=site/Caddyfile=, validate the complete configuration and reload Caddy.
+Do not replace unrelated virtual hosts. Ordinary releases do not
+require Caddy changes. Keep the previous release until verified.
