@@ -2,6 +2,11 @@
 #+startup: showall
 #+language: en
 
+#+attr_html: :alt Kairos
+[[file:brand/github.png]]
+
+[[file:site/README.org][Run the interactive time travel demo]] · [[file:brand/README.org][Logos and media kit]]
+
 * What is Kairos?
 
 Kairos is an immutable, time-traveling EAV database with a Datalog

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -eu
+cd "$(dirname "$0")"
+args=(--noinform --no-sysinit --no-userinit --non-interactive)
+setup=${QUICKLISP_SETUP:-"$HOME/quicklisp/setup.lisp"}
+if [[ -f "$setup" ]]; then args+=(--load "$setup"); fi
+exec "${SBCL:-sbcl}" "${args[@]}" --load server.lisp

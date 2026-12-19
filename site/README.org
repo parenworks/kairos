@@ -1,0 +1,41 @@
+#+title: Kairos project site
+
+* Local preview
+
+Run =./site/serve= from the Kairos checkout and open
+http://127.0.0.1:5311/. Set =PORT= to choose another loopback port.
+Stop with Ctrl-C. Restart after editing the Lisp or HTML.
+
+The site needs SBCL, Kairos and [[https://github.com/parenworks/Fluxion][Fluxion]] with =action-field= and
+custom session cookies. The launcher looks for Fluxion in a sibling
+directory called =Fluxion=. Set =FLUXION_ROOT= to select another
+checkout. Dependencies are loaded through Quicklisp if available,
+or ASDF otherwise. The site is not loaded by the database system.
+
+* Time travel
+
+Each browser session gets an in-memory Kairos database with five
+fictional observations of the Asteria probe. Select a point to run a
+Datalog query with =:as-of=. Compare snapshots shows the net changes
+from that transaction to the latest, or from the previous transaction
+if the latest is selected. Commit adds one of two fixed observations
+at the head. Historical reads never move the writer backwards.
+
+The displayed distances are illustrative, not telemetry. Reset creates
+a new disposable flight. Refresh retains the browser session. Stopping
+the preview or expiring a session discards its data. No log, journal or
+external database is opened, and the UI does not evaluate visitor code.
+
+* Checks
+
+With Chromium and Playwright Core available, start the preview and run
+=node site/check.cjs= from the project root. The check uses independent
+browser contexts and only exercises the disposable demo.
+
+* Assets
+
+The [[file:../brand/README.org][media kit]] is available at the bottom of the page. The web fonts
+are Latin WOFF2 subsets from Fontsource: Newsreader variable 5.3.1,
+Manrope variable 5.3.2 and IBM Plex Mono 400 5.3.2. Their SIL Open Font
+Licenses are in =site/static/= alongside the fonts. No external fonts,
+analytics or third-party scripts are loaded.

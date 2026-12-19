@@ -1,0 +1,33 @@
+#+title: Kairos visual identity
+
+[[file:github.png]]
+
+The two halves of an hourglass meet at a single moment. The folded
+edges form a K. The orbital illustration connects the mark to the
+flight history in the [[file:../site/README.org][live example]].
+
+* Assets
+
+- [[file:mark.svg][Master mark]] for small spaces and application chrome.
+- [[file:kairos.svg][Wordmark for light backgrounds]] and [[file:kairos-dark.svg][wordmark for dark backgrounds]].
+- [[file:icon.png][512 px square icon]] and [[file:github.png][theme-independent repository badge]].
+- [[file:social.png][1280 x 640 social card]] for link previews and announcements.
+- [[file:../site/static/epoch.webp][Orbital illustration]] for dark backgrounds.
+
+Keep the proportions of the mark and allow at least a quarter of
+its width in clear space. Use the square icon when the background
+is unknown. The main colours are night =#0b0c0f=, gold =#ffc474=
+and ivory =#fff8ea=. The wordmark is outlined, so the SVGs require
+no installed fonts or external requests.
+
+* Regeneration
+
+Edit =mark.svg= and run this from the Kairos root:
+
+#+begin_src sh
+uv run --no-project --with fonttools --with brotli --with pillow python brand/render.py
+#+end_src
+
+The generator also requires =rsvg-convert=. It uses the bundled
+Newsreader and Manrope fonts and the original orbital illustration.
+GitHub's repository social preview is a separate setting from the README.

@@ -1,0 +1,148 @@
+<a class="skip" href="#main">Skip to main content</a>
+<svg class="symbols" width="0" height="0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+  <symbol id="external" viewBox="0 0 24 24"><path d="M5 19 19 5M7 5h12v12"/></symbol>
+  <symbol id="history" viewBox="0 0 24 24"><path d="M3 5v5h5M3 10a9 9 0 1 1 1.6 7.4M12 7v5l3.5 2"/></symbol>
+  <symbol id="reset" viewBox="0 0 24 24"><path d="M3 5v5h5M3 10a9 9 0 1 1 1.6 7.4"/></symbol>
+  <symbol id="book" viewBox="0 0 24 24"><path d="M12 6C9 4 6 4 2 5v14c4-1 7-1 10 1 3-2 6-2 10-1V5c-4-1-7-1-10 1v14"/></symbol>
+  <symbol id="octo" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .8a11.5 11.5 0 0 0-3.64 22.41c.58.1.78-.24.78-.55v-2.22c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.72.08-.7.08-.7 1.16.08 1.77 1.2 1.77 1.2 1.02 1.76 2.68 1.25 3.34.96.1-.75.4-1.25.73-1.54-2.56-.29-5.24-1.28-5.24-5.68 0-1.26.44-2.28 1.18-3.09-.12-.29-.51-1.46.12-3.05 0 0 .97-.31 3.16 1.18a11 11 0 0 1 5.76 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.59.24 2.76.12 3.05.74.81 1.18 1.83 1.18 3.09 0 4.42-2.7 5.39-5.26 5.68.41.35.78 1.05.78 2.12v3.22c0 .31.21.66.79.55A11.5 11.5 0 0 0 12 .8Z"/></symbol>
+</svg>
+<header id="top">
+  <nav class="wrap" aria-label="Main">
+    <a class="brand" href="#top"><img src="/brand/kairos-dark.svg" alt="Kairos" width="142" height="36"></a>
+    <div class="links">
+      <a href="#demo">Time travel</a>
+      <a href="#architecture">Architecture</a>
+      <a href="#docs">Documentation</a>
+    </div>
+    <a class="github" href="https://github.com/parenworks/kairos">
+      <svg aria-hidden="true"><use href="#octo"/></svg> GitHub <svg aria-hidden="true"><use href="#external"/></svg>
+    </a>
+  </nav>
+</header>
+<main id="main">
+  <section class="hero wrap">
+    <div class="sky" aria-hidden="true">
+      <img width="1920" height="1472" src="/static/epoch.webp" alt="" fetchpriority="high">
+      <svg class="dial" viewBox="-300 -300 600 600" fill="none">
+        <circle r="228" stroke-dasharray="0.9 5.07" stroke-width="6"/>
+        <circle r="226" stroke-dasharray="1.2 22.47" stroke-width="11"/>
+        <circle r="207"/>
+        <circle r="258" stroke-dasharray="88 17 300 44 45 49" opacity=".45"/>
+        <path d="M-250 0h16M250 0h-16M0-250v16M0 250v-16" stroke-width="1.4"/>
+        <g class="orbit">
+          <circle cx="0" cy="-207" r="4"/>
+          <circle cx="179.3" cy="103.5" r="3.5"/>
+          <circle cx="-179.3" cy="103.5" r="3.5"/>
+        </g>
+        <g class="stars">
+          <path d="M-228-134q0 11-11 11 11 0 11 11 0-11 11-11-11 0-11-11Z"/>
+          <path d="M223 147q0 9-9 9 9 0 9 9 0-9 9-9-9 0-9-9Z"/>
+        </g>
+      </svg>
+    </div>
+    <div class="intro">
+      <div class="label"><span class="star"></span> Temporal database</div>
+      <h1>A database that<br><em>remembers.</em></h1>
+      <p>Kairos is an immutable database for Common Lisp. Query any recorded transaction with Datalog, compare snapshots, and see exactly what changed.</p>
+      <div class="actions">
+        <a class="primary" href="#start">Get started <svg aria-hidden="true"><use href="#arrow"/></svg></a>
+        <a class="secondary" href="#demo"><svg aria-hidden="true"><use href="#history"/></svg>Try time travel</a>
+      </div>
+    </div>
+  </section>
+  <section class="wrap" id="demo" aria-label="Interactive database">
+    {mission}
+    <p class="footnote">Real Kairos transactions in a private, in-memory demo. Distances are simulated from Earth.</p>
+  </section>
+  <section class="wrap section" id="architecture">
+    <div class="label"><span class="star"></span> Architecture</div>
+    <h2>Change the present.<br><em>Keep the past.</em></h2>
+    <div class="principles">
+      <article>
+        <svg class="diagram" viewBox="0 0 90 62" aria-hidden="true">
+          <path d="M3 36l36 18 36-18M3 26l36 18 36-18M3 16 39 1l36 15-36 18z"/>
+          <path d="m17 16 22 10 21-10-21-9z" fill="currentColor" opacity=".3"/>
+        </svg>
+        <h3>Immutable facts</h3>
+        <p>Each fact connects an entity, an attribute and a value. When a value changes, Kairos records a new assertion and retires the old one without rewriting its history.</p>
+      </article>
+      <article>
+        <svg class="diagram" viewBox="0 0 90 62" aria-hidden="true">
+          <circle cx="23" cy="29" r="22"/><circle cx="50" cy="29" r="22"/>
+          <path d="M36.5 11.6a22 22 0 0 1 0 34.8 22 22 0 0 1 0-34.8" fill="currentColor" opacity=".3"/>
+          <circle cx="36.5" cy="29" r="3" fill="currentColor"/>
+        </svg>
+        <h3>Datalog queries</h3>
+        <p>Describe the relationships you want to find. Run the same query against the latest data, a specific transaction, or a snapshot at a recorded time.</p>
+      </article>
+      <article>
+        <svg class="diagram" viewBox="0 0 90 62" aria-hidden="true">
+          <ellipse cx="35" cy="12" rx="29" ry="10"/>
+          <path d="M6 12v33a29 10 0 0 0 58 0V12M6 23a29 10 0 0 0 58 0M6 34a29 10 0 0 0 58 0"/>
+          <circle cx="35" cy="12" r="3" fill="currentColor"/>
+        </svg>
+        <h3>Durable history</h3>
+        <p>Start in memory or use a write-ahead log on disk. Checkpoints preserve the schema and transaction history, so earlier snapshots remain available after recovery.</p>
+      </article>
+    </div>
+    <a class="textlink" href="https://github.com/parenworks/kairos/blob/main/DESIGN.org">Read the design notes <svg aria-hidden="true"><use href="#external"/></svg></a>
+  </section>
+  <section class="wrap section start" id="start">
+    <div>
+      <div class="label"><span class="star"></span> Quick start</div>
+      <h2>Try it at the <em>REPL.</em></h2>
+      <p>With SBCL and Quicklisp on Linux, clone Kairos into your local projects directory. Run the example in a fresh Lisp session to see the phase before launch.</p>
+      <a class="textlink" href="https://github.com/parenworks/kairos#dependencies">Check dependencies <svg aria-hidden="true"><use href="#external"/></svg></a>
+    </div>
+    <div class="sample">
+      <div class="pane-head"><span>Terminal</span></div>
+      <pre><code>git clone https://github.com/parenworks/kairos.git \
+  ~/quicklisp/local-projects/kairos
+sbcl</code></pre>
+      <div class="pane-head"><span>Common Lisp</span></div>
+      <pre id="repl"><code>(<b>ql:quickload</b> :kairos)
+(<b>kairos:with-db</b> (:memory :schema
+    (kairos:defschema
+      (<em>:probe/phase</em> :db.type/string :db.card/one)))
+  (dolist (phase '(<em>"Preflight" "Ascent"</em>))
+    (kairos:transact
+      (list (kairos:make-datom 1 <em>:probe/phase</em> phase))))
+  (<b>kairos:q</b> :select (?phase)
+            :where ((1 <em>:probe/phase</em> ?phase))
+            :in (<em>:as-of</em> 1)))</code></pre>
+      <div class="return"><span>Result</span> <code>(((?PHASE . "Preflight")))</code></div>
+    </div>
+  </section>
+  <section class="wrap section" id="docs">
+    <div class="label"><span class="star"></span> Documentation</div>
+    <h2>Explore Kairos.</h2>
+    <div class="docs">
+      <a href="https://github.com/parenworks/kairos/blob/main/README.org">Getting started</a>
+      <a href="https://github.com/parenworks/kairos/blob/main/docs/API.org">API reference</a>
+      <a href="https://github.com/parenworks/kairos/blob/main/DESIGN.org">Database design</a>
+      <a href="https://github.com/parenworks/kairos/blob/main/PERFORMANCE.org">Performance</a>
+      <a href="https://github.com/parenworks/kairos#operating-a-local-database">Local operations</a>
+      <a href="https://github.com/parenworks/kairos/blob/main/TODO.org">Roadmap</a>
+    </div>
+    <details class="assets">
+      <summary>Logos and media kit</summary>
+      <div class="press">
+        <img src="/brand/social.png" loading="lazy" width="1280" height="640" alt="Kairos social card with the orbital illustration">
+        <div>
+          <a download href="/brand/mark.svg">Standalone mark <span>SVG</span></a>
+          <a download href="/brand/kairos-dark.svg">Wordmark on dark <span>SVG</span></a>
+          <a download href="/brand/kairos.svg">Wordmark on light <span>SVG</span></a>
+          <a download href="/brand/icon.png">App icon <span>512 × 512 PNG</span></a>
+          <a download href="/brand/social.png">Social preview <span>1280 × 640 PNG</span></a>
+        </div>
+      </div>
+    </details>
+  </section>
+</main>
+<footer class="wrap">
+  <a href="#top" class="brand"><img src="/brand/kairos-dark.svg" alt="Kairos" width="108" height="27"></a>
+  <span>Experimental · AGPL-3.0-or-later</span>
+  <a href="https://github.com/parenworks/kairos">Source</a>
+  <a href="https://fluxion.paren.works/">Built with Fluxion</a>
+</footer>
