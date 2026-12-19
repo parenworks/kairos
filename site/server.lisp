@@ -39,6 +39,7 @@
                 :x-frame-options "DENY" :referrer-policy "no-referrer")
           (list (if session
                     (fx:render-page :title "Kairos | A database that remembers"
+                                    :script-path "/static/fluxion.js?views=1"
                                     :csrf-token (fx:session-csrf-token session)
                                     :head-html *head* :body-html body)
                     ;; No runtime or EventSource retries on the static fallback.
@@ -63,13 +64,11 @@
         (cond
           ((equal (getf env :path-info) "/")
            (bt:with-lock-held (lock)
-             (let ((capacity (fluxion.server:app-capacity app))
-                   (queue (and session (fluxion.server:session-event-queue session))))
+             (let ((capacity (fluxion.server:app-capacity app)))
                (if (or (and (null session)
                             (bt:with-lock-held ((fx:app-session-lock app))
                               (>= (fluxion.server:app-session-count app) limit)))
-                       (and (zerop (cdr (assoc :sse_available capacity)))
-                            (or (null queue) (fluxion.server:eq-closed-p queue))))
+                       (zerop (cdr (assoc :sse_available capacity))))
                    (page nil)
                    (funcall handler env)))))
           (session (funcall handler env))
@@ -94,7 +93,7 @@
              (and (eq method :post) (equal path "/action/mission/visit")))
          (funcall demo env))
         ((and (eq method :get)
-              (member path '("/static/site.css" "/static/epoch.webp"
+              (member path '("/health" "/static/site.css" "/static/epoch.webp"
                              "/static/newsreader-normal.woff2" "/static/newsreader-italic.woff2"
                              "/static/manrope-normal.woff2" "/static/ibm-plex-mono.woff2"
                              "/static/newsreader-OFL.txt" "/static/manrope-OFL.txt"

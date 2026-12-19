@@ -8,7 +8,7 @@ case "$mode" in --stage|--activate|--deploy) ;; *) exit 2 ;; esac
 test -z "$(git status --porcelain)" || { echo 'Commit changes before deploying.' >&2; exit 1; }
 rev=$(git rev-parse HEAD)
 fluxion=${FLUXION_ROOT:-../Fluxion}
-pin=581a530deb0db55456cc86d86b074113d789a539
+pin=f80d7c590f3a44475fc6b79d7d108b2ef7807990
 remote=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$host")
 base=/opt/kairos-site
 if [[ $mode == --activate ]]; then

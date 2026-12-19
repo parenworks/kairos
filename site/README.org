@@ -46,7 +46,10 @@ analytics or third-party scripts are loaded.
 Use =SITE_ORIGIN=https://kairos.paren.works node site/check.cjs= to test
 two independent sessions over TLS. Each demo session expires after
 30 minutes idle. The default limit is 512 retained sessions and 32
-live streams. At capacity the rest of the site remains readable.
+live streams. Tabs sharing the session use separate streams and follow
+the same flight. At capacity the rest of the site remains readable.
+Keep the Caddy block in sync with the application: it excludes SSE from
+compression and keeps the loopback monitoring route =/health= private.
 
 On a Linux system with systemd, SBCL, a C compiler, libfixposix
 development files and OpenSSL, create a system account and group
