@@ -19,6 +19,12 @@ The name comes from the Greek καιρός, meaning "the opportune moment"
 query the state as of any specific moment in time is a kind of kairos
 engine.
 
+* Community and support
+
+[[https://web.libera.chat/#paren.works][Join the conversation]] in =#paren.works= on Libera.Chat. Ask about data
+modelling, historical queries or something you're building. You can join
+from your browser. For reproducible bugs, use [[https://github.com/parenworks/kairos/issues][GitHub Issues]].
+
 * Key features
 
 - *Immutable EAV tuples* :: all data is stored as (entity, attribute,

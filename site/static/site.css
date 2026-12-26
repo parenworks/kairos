@@ -144,6 +144,7 @@ ins { color: var(--gold); text-decoration: none; }
 .footnote { font-size: .8rem; color: var(--dim); text-align: center; margin-top: 16px; }
 
 .section { margin-top: 108px; }
+#community p + p { margin-top: 1rem; }
 .section h2 { font-size: clamp(2.75rem, 4.6vw, 4.3rem); line-height: 1.02; margin: 26px 0; }
 .principles, .docs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 5%; }
 .principles { margin-top: 45px; }
