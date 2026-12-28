@@ -23,7 +23,7 @@
 (defparameter *head* "<link rel='icon' href='/brand/icon.png'>
 <link rel='stylesheet' href='/static/site.css'>
 <meta name='description' content='An immutable database for Common Lisp. Query any recorded transaction with Datalog and compare snapshots.'>
-<meta property='og:title' content='Kairos | A database that remembers'>
+<meta property='og:title' content='Kairos | See your data as it was'>
 <meta property='og:image' content='https://kairos.paren.works/brand/social.png'>")
 
 (defun page (session)
@@ -38,7 +38,7 @@
     (list 200 '(:content-type "text/html; charset=utf-8" :cache-control "no-store"
                 :x-frame-options "DENY" :referrer-policy "no-referrer")
           (list (if session
-                    (fx:render-page :title "Kairos | A database that remembers"
+                    (fx:render-page :title "Kairos | See your data as it was"
                                     :script-path "/static/fluxion.js?views=1"
                                     :csrf-token (fx:session-csrf-token session)
                                     :head-html *head* :body-html body)
@@ -47,7 +47,7 @@
                       (:doctype)
                       (:html (:head (:meta :charset "utf-8")
                                     (:meta :name "viewport" :content "width=device-width, initial-scale=1")
-                                    (:title "Kairos | A database that remembers")
+                                    (:title "Kairos | See your data as it was")
                                     (:raw *head*))
                              (:body (:raw body)))))))))
 
